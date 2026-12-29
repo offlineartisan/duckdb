@@ -1,0 +1,114 @@
+# name: test/sql/storage/compression/alprd/alprd_dict_lookup_edge_cases.test
+# description: Test ALPRD dictionary lookup edge cases (unsampled zero-key exceptions with partial dict, tails < 16, full 8-entry dict with exceptions)
+# group: [alprd]
+
+load {TEST_DIR}/test_alprd_dict_lookup.db
+
+statement ok
+SET force_compression='uncompressed'
+
+# Case 1: DOUBLE with < 8 dictionary entries (only 2 sampled exponents), unsampled +0.0 exceptions
+# hitting both the SIMD path and the < 16 tail vector (2055 rows = 2 * 1024 + 7).
+statement ok
+CREATE TABLE ref_double_partial_dict AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i IN (1, 17, 511, 1023, 1025, 1029, 2049, 2054) THEN 0.0::DOUBLE
+		WHEN i % 3 = 0 THEN (10.0 + (i % 97) * 1.23456789e-5)::DOUBLE
+		ELSE (1000.0 + (i % 131) * 9.87654321e-5)::DOUBLE
+	END AS data
+FROM range(2055) tbl(i);
+
+# Case 2: DOUBLE with full 8-entry dictionary + exceptions + non-multiple-of-16 tail (2061 rows)
+statement ok
+CREATE TABLE ref_double_full_dict AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i % 29 = 0 THEN (pow(2.0, ((i * 7) % 60) - 30) * (1.0 + (i % 53) * 1e-4))::DOUBLE
+		WHEN i % 97 = 0 THEN 0.0::DOUBLE
+		ELSE (pow(2.0, (i % 8)) * (1.0 + (i % 199) * 1e-5))::DOUBLE
+	END AS data
+FROM range(2061) tbl(i);
+
+# Case 3: FLOAT with < 8 dictionary entries, unsampled +0.0 exceptions in SIMD and < 16 tail (2055 rows)
+statement ok
+CREATE TABLE ref_float_partial_dict AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i IN (1, 19, 513, 1023, 1026, 1030, 2049, 2054) THEN 0.0::FLOAT
+		WHEN i % 3 = 0 THEN (10.0 + (i % 97) * 1.234e-4)::FLOAT
+		ELSE (1000.0 + (i % 131) * 9.876e-4)::FLOAT
+	END AS data
+FROM range(2055) tbl(i);
+
+# Case 4: FLOAT with full 8-entry dictionary + exceptions + tail < 16 (2061 rows)
+statement ok
+CREATE TABLE ref_float_full_dict AS
+SELECT
+	i AS id,
+	CASE
+		WHEN i % 29 = 0 THEN (pow(2.0, ((i * 7) % 40) - 20) * (1.0 + (i % 53) * 1e-4))::FLOAT
+		WHEN i % 97 = 0 THEN 0.0::FLOAT
+		ELSE (pow(2.0, (i % 8)) * (1.0 + (i % 199) * 1e-4))::FLOAT
+	END AS data
+FROM range(2061) tbl(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET force_compression='alprd'
+
+statement ok
+CREATE TABLE alprd_double_partial_dict AS SELECT * FROM ref_double_partial_dict;
+
+statement ok
+CREATE TABLE alprd_double_full_dict AS SELECT * FROM ref_double_full_dict;
+
+statement ok
+CREATE TABLE alprd_float_partial_dict AS SELECT * FROM ref_float_partial_dict;
+
+statement ok
+CREATE TABLE alprd_float_full_dict AS SELECT * FROM ref_float_full_dict;
+
+statement ok
+CHECKPOINT;
+
+query I
+SELECT compression FROM pragma_storage_info('alprd_double_partial_dict') WHERE segment_type == 'DOUBLE' AND compression != 'ALPRD';
+----
+
+query I
+SELECT compression FROM pragma_storage_info('alprd_double_full_dict') WHERE segment_type == 'DOUBLE' AND compression != 'ALPRD';
+----
+
+query I
+SELECT compression FROM pragma_storage_info('alprd_float_partial_dict') WHERE segment_type == 'FLOAT' AND compression != 'ALPRD';
+----
+
+query I
+SELECT compression FROM pragma_storage_info('alprd_float_full_dict') WHERE segment_type == 'FLOAT' AND compression != 'ALPRD';
+----
+
+query I
+SELECT COUNT(*) FROM ref_double_partial_dict r JOIN alprd_double_partial_dict a USING (id) WHERE r.data IS DISTINCT FROM a.data;
+----
+0
+
+query I
+SELECT COUNT(*) FROM ref_double_full_dict r JOIN alprd_double_full_dict a USING (id) WHERE r.data IS DISTINCT FROM a.data;
+----
+0
+
+query I
+SELECT COUNT(*) FROM ref_float_partial_dict r JOIN alprd_float_partial_dict a USING (id) WHERE r.data IS DISTINCT FROM a.data;
+----
+0
+
+query I
+SELECT COUNT(*) FROM ref_float_full_dict r JOIN alprd_float_full_dict a USING (id) WHERE r.data IS DISTINCT FROM a.data;
+----
+0
