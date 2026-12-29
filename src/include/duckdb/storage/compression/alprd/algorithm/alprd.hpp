@@ -11,6 +11,8 @@
 #include "duckdb/storage/compression/patas/patas.hpp"
 #include "duckdb/storage/compression/alprd/alprd_constants.hpp"
 
+#include "duckdb/common/autovec.hpp"
+#include "duckdb/common/bit_utils.hpp"
 #include "duckdb/common/bitpacking.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -18,6 +20,7 @@
 #include "duckdb/common/numeric_utils.hpp"
 
 #include <cmath>
+#include <cstring>
 
 namespace duckdb {
 
@@ -35,7 +38,7 @@ class AlpRDCompressionData {
 public:
 	using EXACT_TYPE = typename FloatingToExact<T>::TYPE;
 
-	AlpRDCompressionData() : right_bit_width(0), left_bit_width(0), exceptions_count(0) {
+	AlpRDCompressionData() : right_bit_width(0), left_bit_width(0), exceptions_count(0), actual_dictionary_size(0) {
 	}
 
 	void Reset() {
@@ -55,7 +58,6 @@ public:
 	uint16_t exceptions_positions[AlpRDConstants::ALP_VECTOR_SIZE];
 	idx_t left_bit_packed_size;
 	idx_t right_bit_packed_size;
-	unordered_map<uint16_t, uint16_t> left_parts_dict_map;
 	uint8_t actual_dictionary_size;
 
 	idx_t RequiredSpace() const {
@@ -64,6 +66,120 @@ public:
 		                                 (AlpRDConstants::EXCEPTION_SIZE + AlpRDConstants::EXCEPTION_POSITION_SIZE) +
 		                             AlpRDConstants::EXCEPTIONS_COUNT_SIZE;
 		return required_space;
+	}
+};
+
+struct AlpRDDictionaryEncoder {
+	static inline uint64_t ZeroU16Lanes(uint64_t word) {
+		constexpr uint64_t LOW15 = 0x7FFF7FFF7FFF7FFFULL;
+		constexpr uint64_t MSB16 = 0x8000800080008000ULL;
+		return ~(((word & LOW15) + LOW15) | word) & MSB16;
+	}
+
+	static inline uint32_t PackU16LaneFlags(uint64_t flags) {
+		constexpr uint64_t PACK_U16 = 0x0001000200040008ULL;
+		return static_cast<uint32_t>(((flags >> 15) * PACK_U16) >> 48) & 0xFu;
+	}
+
+	static inline void EncodeLeftParts(uint16_t *DUCKDB_BITPACKING_RESTRICT left_parts, idx_t n_values,
+	                                   const uint16_t *DUCKDB_BITPACKING_RESTRICT dict_ptr, uint8_t dict_size,
+	                                   uint16_t *DUCKDB_BITPACKING_RESTRICT exceptions,
+	                                   uint16_t *DUCKDB_BITPACKING_RESTRICT exceptions_positions,
+	                                   uint16_t &exceptions_count) {
+		D_ASSERT(dict_size <= AlpRDConstants::MAX_DICTIONARY_SIZE);
+		idx_t i = 0;
+
+#if DUCKDB_AUTOVEC
+#if DUCKDB_AUTOVEC_X86 && defined(__AVX2__)
+		constexpr idx_t LANES = 16;
+		using U16Vec = uint16_t __attribute__((vector_size(32)));
+		using I8Vec = char __attribute__((vector_size(32)));
+#else
+		constexpr idx_t LANES = 8;
+		using U16Vec = uint16_t __attribute__((vector_size(16)));
+#if DUCKDB_AUTOVEC_X86
+		using I8Vec = char __attribute__((vector_size(16)));
+#endif
+#endif
+		const U16Vec zero {};
+		U16Vec dict_vecs[AlpRDConstants::MAX_DICTIONARY_SIZE];
+		for (uint8_t d = 0; d < dict_size; d++) {
+			dict_vecs[d] = zero + dict_ptr[d];
+		}
+		const U16Vec miss_vec = zero + static_cast<uint16_t>(dict_size);
+
+		for (; i + LANES <= n_values; i += LANES) {
+			U16Vec keys;
+			std::memcpy(&keys, left_parts + i, sizeof(keys));
+			U16Vec indices = miss_vec;
+			// Iterate descending so the lowest matching dictionary index wins.
+			for (uint8_t d = dict_size; d > 0; d--) {
+				const auto eq = static_cast<U16Vec>(keys == dict_vecs[d - 1]);
+				indices = (indices & ~eq) | ((zero + static_cast<uint16_t>(d - 1)) & eq);
+			}
+
+			// Extract exception lanes before overwriting left_parts[i..i+LANES-1].
+			const auto exc_vec = (indices == miss_vec);
+			uint32_t exc_mask;
+#if DUCKDB_AUTOVEC_X86 && defined(__AVX2__)
+			I8Vec exc_bytes;
+			std::memcpy(&exc_bytes, &exc_vec, sizeof(exc_bytes));
+			exc_mask = static_cast<uint32_t>(__builtin_ia32_pmovmskb256(exc_bytes)) & 0x55555555u;
+			constexpr idx_t LANE_SHIFT = 1;
+#elif DUCKDB_AUTOVEC_X86
+			I8Vec exc_bytes;
+			std::memcpy(&exc_bytes, &exc_vec, sizeof(exc_bytes));
+			exc_mask = static_cast<uint32_t>(__builtin_ia32_pmovmskb128(exc_bytes)) & 0x5555u;
+			constexpr idx_t LANE_SHIFT = 1;
+#else
+			uint64_t exc_words[2];
+			std::memcpy(exc_words, &exc_vec, sizeof(exc_words));
+			constexpr uint64_t MSB16 = 0x8000800080008000ULL;
+			exc_mask = PackU16LaneFlags(exc_words[0] & MSB16) | (PackU16LaneFlags(exc_words[1] & MSB16) << 4);
+			constexpr idx_t LANE_SHIFT = 0;
+#endif
+			while (exc_mask) {
+				const idx_t lane = CountZeros<uint32_t>::Trailing(exc_mask) >> LANE_SHIFT;
+				exc_mask &= exc_mask - 1;
+				exceptions[exceptions_count] = left_parts[i + lane];
+				exceptions_positions[exceptions_count] = UnsafeNumericCast<uint16_t>(i + lane);
+				exceptions_count++;
+			}
+			std::memcpy(left_parts + i, &indices, sizeof(indices));
+		}
+#endif
+
+		// Tail (< LANES) and portable SWAR path: pack the <= 8 dictionary entries into two uint64_t words.
+		if (i < n_values) {
+			uint64_t dict_lo = 0;
+			uint64_t dict_hi = 0;
+			for (uint8_t d = 0; d < dict_size; d++) {
+				if (d < 4) {
+					dict_lo |= static_cast<uint64_t>(dict_ptr[d]) << (d * 16);
+				} else {
+					dict_hi |= static_cast<uint64_t>(dict_ptr[d]) << ((d - 4) * 16);
+				}
+			}
+			const uint32_t sentinel = 1u << dict_size;
+			const uint32_t valid_mask = sentinel - 1u;
+			constexpr uint64_t REPEAT_U16 = 0x0001000100010001ULL;
+			for (; i < n_values; i++) {
+				const uint16_t dictionary_key = left_parts[i];
+				const uint64_t needle = REPEAT_U16 * dictionary_key;
+				const uint32_t match_lo = PackU16LaneFlags(ZeroU16Lanes(dict_lo ^ needle));
+				const uint32_t match_hi = PackU16LaneFlags(ZeroU16Lanes(dict_hi ^ needle));
+				const uint32_t match_mask = ((match_lo | (match_hi << 4)) & valid_mask) | sentinel;
+				const uint16_t dictionary_index = static_cast<uint16_t>(CountZeros<uint32_t>::Trailing(match_mask));
+				left_parts[i] = dictionary_index;
+
+				//! Left parts not found in the dictionary are stored as exceptions
+				if (dictionary_index >= dict_size) {
+					exceptions[exceptions_count] = dictionary_key;
+					exceptions_positions[exceptions_count] = UnsafeNumericCast<uint16_t>(i);
+					exceptions_count++;
+				}
+			}
+		}
 	}
 };
 
@@ -122,11 +238,6 @@ struct AlpRDCompression {
 				//! The dict keys are mapped to the left part themselves
 				compression_data.left_parts_dict[dict_idx] =
 				    UnsafeNumericCast<uint16_t>(left_parts_sorted_repetitions[dict_idx].hash);
-				compression_data.left_parts_dict_map.insert({compression_data.left_parts_dict[dict_idx], dict_idx});
-			}
-			//! Pararelly we store a map of the dictionary to quickly resolve exceptions during encoding
-			for (idx_t i = actual_dictionary_size + 1; i < left_parts_sorted_repetitions.size(); i++) {
-				compression_data.left_parts_dict_map.insert({left_parts_sorted_repetitions[i].hash, i});
 			}
 			compression_data.left_bit_width = left_bit_width;
 			compression_data.right_bit_width = right_bit_width;
@@ -165,33 +276,20 @@ struct AlpRDCompression {
 		uint16_t left_parts[AlpRDConstants::ALP_VECTOR_SIZE];
 
 		// Cutting the floating point values
+		const uint8_t right_bit_width = compression_data.right_bit_width;
+		const uint64_t right_mask = (1ULL << right_bit_width) - 1;
 		for (idx_t i = 0; i < n_values; i++) {
 			EXACT_TYPE tmp = input_vector[i];
-			right_parts[i] = tmp & ((1ULL << compression_data.right_bit_width) - 1);
-			left_parts[i] = UnsafeNumericCast<uint16_t>(tmp >> compression_data.right_bit_width);
+			right_parts[i] = tmp & right_mask;
+			left_parts[i] = UnsafeNumericCast<uint16_t>(tmp >> right_bit_width);
 		}
 
-		// Dictionary encoding for left parts
-		for (idx_t i = 0; i < n_values; i++) {
-			uint16_t dictionary_index;
-			auto dictionary_key = left_parts[i];
-			if (compression_data.left_parts_dict_map.find(dictionary_key) ==
-			    compression_data.left_parts_dict_map.end()) {
-				//! If not found on the dictionary we store the smallest non-key index as exception (the dict size)
-				dictionary_index = compression_data.actual_dictionary_size;
-			} else {
-				dictionary_index = compression_data.left_parts_dict_map[dictionary_key];
-			}
-			left_parts[i] = dictionary_index;
-
-			//! Left parts not found in the dictionary are stored as exceptions
-			if (dictionary_index >= compression_data.actual_dictionary_size) {
-				compression_data.exceptions[compression_data.exceptions_count] = dictionary_key;
-				compression_data.exceptions_positions[compression_data.exceptions_count] =
-				    UnsafeNumericCast<uint16_t>(i);
-				compression_data.exceptions_count++;
-			}
-		}
+		// Dictionary encoding for left parts against the <= 8 entry dictionary
+		uint16_t exceptions_count = compression_data.exceptions_count;
+		AlpRDDictionaryEncoder::EncodeLeftParts(left_parts, n_values, compression_data.left_parts_dict,
+		                                        compression_data.actual_dictionary_size, compression_data.exceptions,
+		                                        compression_data.exceptions_positions, exceptions_count);
+		compression_data.exceptions_count = exceptions_count;
 
 		auto right_bit_packed_size = BitpackingPrimitives::GetRequiredSize(n_values, compression_data.right_bit_width);
 		auto left_bit_packed_size = BitpackingPrimitives::GetRequiredSize(n_values, compression_data.left_bit_width);
