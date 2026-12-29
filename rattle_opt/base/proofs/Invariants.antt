@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.duckdb_alprd_base.crate.given use
+    encode_left_parts_base-given, lookup_dict8_base-given, split_encode_u32_base-given,
+    split_encode_u64_base-given
+from Rattle.duckdb_alprd_base.specs use exc_count, exc_keys, exc_pos, first_match_idx, split_left, split_right
+from RattleGenerated.Prelude use length, take, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub lookup_dict8_base {𝓁} : lookup_dict8_base-given {𝓁, _}
+lookup_dict8_base = record {
+  loop-j = λ now.
+    (now.j ≤ now.dict_size)
+    × ((p : ℕ) → p < now.j → get_or now.dict.now p 0 ≢ now.key);
+  loop-j-measure = λ now. now.dict_size - now.j;
+}
+
+abbrev pub encode_left_parts_base {𝓁} : encode_left_parts_base-given {𝓁, _}
+encode_left_parts_base = record {
+  loop-i = λ now.
+    let active = take now.dict_size now.dict.now in
+    (now.i ≤ now.n_values)
+    × (now.exc_count ≤ now.i)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × (length now.exceptions.old ≡ length now.args.exceptions.old)
+    × (length now.exception_positions.old ≡ length now.args.exception_positions.old)
+    × ((k : ℕ) → k < now.i
+        → get_or now.left_parts.old k 0 ≡ first_match_idx active (get_or now.args.left_parts.old k 0))
+    × ((k : ℕ) → now.i ≤ k → k < now.n_values
+        → get_or now.left_parts.old k 0 ≡ get_or now.args.left_parts.old k 0)
+    × (now.exc_count ≡ exc_count active (take now.i now.args.left_parts.old))
+    × (take now.exc_count now.exceptions.old ≡ exc_keys active (take now.i now.args.left_parts.old))
+    × (take now.exc_count now.exception_positions.old ≡ exc_pos active (take now.i now.args.left_parts.old) 0);
+  loop-i-measure = λ now. now.n_values - now.i;
+}
+
+abbrev pub split_encode_u64_base {𝓁} : split_encode_u64_base-given {𝓁, _}
+split_encode_u64_base = record {
+  loop-i = λ now.
+    (now.i ≤ now.n_values)
+    × (length now.right_parts.old ≡ length now.args.right_parts.old)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × ((k : ℕ) → k < now.i → get_or now.right_parts.old k 0 ≡ split_right now.right_bit_width (get_or now.input.now k 0))
+    × ((k : ℕ) → k < now.i → get_or now.left_parts.old k 0 ≡ split_left now.right_bit_width (get_or now.input.now k 0));
+  loop-i-measure = λ now. now.n_values - now.i;
+}
+
+abbrev pub split_encode_u32_base {𝓁} : split_encode_u32_base-given {𝓁, _}
+split_encode_u32_base = record {
+  loop-i = λ now.
+    (now.i ≤ now.n_values)
+    × (length now.right_parts.old ≡ length now.args.right_parts.old)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × ((k : ℕ) → k < now.i → get_or now.right_parts.old k 0 ≡ split_right now.right_bit_width (get_or now.input.now k 0))
+    × ((k : ℕ) → k < now.i → get_or now.left_parts.old k 0 ≡ split_left now.right_bit_width (get_or now.input.now k 0));
+  loop-i-measure = λ now. now.n_values - now.i;
+}

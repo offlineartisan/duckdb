@@ -1,0 +1,347 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI FFI bridge exporting paired `*_base` and `*_opt` proved Rattle kernels
+//! for DuckDB ALPRD dictionary encoding and value splitting.
+
+use duckdb_alprd_base::{
+    encode_left_parts_base, lookup_dict8_base, split_encode_u32_base, split_encode_u64_base,
+};
+use duckdb_alprd_opt::{
+    encode_left_parts_opt, lookup_dict8_simd, split_encode_u32_opt, split_encode_u64_opt,
+};
+
+ghost { from Rattle.duckdb_alprd_base.specs use exc_count, exc_keys, exc_pos, first_match_idx, split_left, split_lefts, split_right };
+ghost { from native.List use get_or };
+
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_alprd_lookup_base(dict: &[u16; 8], dict_size: usize, key: u16) -> u16
+    requires { dict_size ≤ 8 }
+    ensures { result ≡ first_match_idx (take dict_size dict.now) key }
+{
+    lookup_dict8_base(dict, dict_size, key)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_alprd_lookup_opt(dict: &[u16; 8], dict_size: usize, key: u16) -> u16
+    requires { dict_size ≤ 8 }
+    ensures { result ≡ first_match_idx (take dict_size dict.now) key }
+{
+    lookup_dict8_simd(dict, dict_size, key)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_alprd_encode_left_parts_base(
+    left_parts: &mut [u16],
+    n_values: usize,
+    dict: &[u16; 8],
+    dict_size: usize,
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (dict_size ≤ 8)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0 ≡ first_match_idx (take dict_size dict.now) (get_or left_parts.old i 0)
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (take n_values left_parts.old)
+    }
+    ensures exc_keys {
+        take result exceptions.new ≡ exc_keys (take dict_size dict.now) (take n_values left_parts.old)
+    }
+    ensures exc_pos {
+        take result exception_positions.new ≡ exc_pos (take dict_size dict.now) (take n_values left_parts.old) 0
+    }
+{
+    encode_left_parts_base(left_parts, n_values, dict, dict_size, exceptions, exception_positions)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_alprd_encode_left_parts_opt(
+    left_parts: &mut [u16],
+    n_values: usize,
+    dict: &[u16; 8],
+    dict_size: usize,
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (dict_size ≤ 8)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0 ≡ first_match_idx (take dict_size dict.now) (get_or left_parts.old i 0)
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (take n_values left_parts.old)
+    }
+    ensures exc_keys {
+        take result exceptions.new ≡ exc_keys (take dict_size dict.now) (take n_values left_parts.old)
+    }
+    ensures exc_pos {
+        take result exception_positions.new ≡ exc_pos (take dict_size dict.now) (take n_values left_parts.old) 0
+    }
+{
+    encode_left_parts_opt(left_parts, n_values, dict, dict_size, exceptions, exception_positions)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_alprd_split_encode_u64_base(
+    input: &[u64],
+    n_values: usize,
+    right_bit_width: u8,
+    dict: &[u16; 8],
+    dict_size: usize,
+    right_parts: &mut [u64],
+    left_parts: &mut [u16],
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (48 ≤ right_bit_width)
+        × (right_bit_width < 64)
+        × (dict_size ≤ 8)
+        × (n_values ≤ length input.now)
+        × (n_values ≤ length right_parts.old)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_right { length right_parts.new ≡ length right_parts.old }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures rights {
+        (i : ℕ) → i < n_values
+        → get_or right_parts.new i 0 ≡ split_right right_bit_width (get_or input.now i 0)
+    }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0
+          ≡ first_match_idx (take dict_size dict.now) (split_left right_bit_width (get_or input.now i 0))
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_keys {
+        take result exceptions.new
+        ≡ exc_keys (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_pos {
+        take result exception_positions.new
+        ≡ exc_pos (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now)) 0
+    }
+{
+    split_encode_u64_base(
+        input,
+        n_values,
+        right_bit_width,
+        dict,
+        dict_size,
+        right_parts,
+        left_parts,
+        exceptions,
+        exception_positions,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_alprd_split_encode_u64_opt(
+    input: &[u64],
+    n_values: usize,
+    right_bit_width: u8,
+    dict: &[u16; 8],
+    dict_size: usize,
+    right_parts: &mut [u64],
+    left_parts: &mut [u16],
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (48 ≤ right_bit_width)
+        × (right_bit_width < 64)
+        × (dict_size ≤ 8)
+        × (n_values ≤ length input.now)
+        × (n_values ≤ length right_parts.old)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_right { length right_parts.new ≡ length right_parts.old }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures rights {
+        (i : ℕ) → i < n_values
+        → get_or right_parts.new i 0 ≡ split_right right_bit_width (get_or input.now i 0)
+    }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0
+          ≡ first_match_idx (take dict_size dict.now) (split_left right_bit_width (get_or input.now i 0))
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_keys {
+        take result exceptions.new
+        ≡ exc_keys (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_pos {
+        take result exception_positions.new
+        ≡ exc_pos (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now)) 0
+    }
+{
+    split_encode_u64_opt(
+        input,
+        n_values,
+        right_bit_width,
+        dict,
+        dict_size,
+        right_parts,
+        left_parts,
+        exceptions,
+        exception_positions,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_alprd_split_encode_u32_base(
+    input: &[u32],
+    n_values: usize,
+    right_bit_width: u8,
+    dict: &[u16; 8],
+    dict_size: usize,
+    right_parts: &mut [u64],
+    left_parts: &mut [u16],
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (16 ≤ right_bit_width)
+        × (right_bit_width < 32)
+        × (dict_size ≤ 8)
+        × (n_values ≤ length input.now)
+        × (n_values ≤ length right_parts.old)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_right { length right_parts.new ≡ length right_parts.old }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures rights {
+        (i : ℕ) → i < n_values
+        → get_or right_parts.new i 0 ≡ split_right right_bit_width (get_or input.now i 0)
+    }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0
+          ≡ first_match_idx (take dict_size dict.now) (split_left right_bit_width (get_or input.now i 0))
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_keys {
+        take result exceptions.new
+        ≡ exc_keys (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_pos {
+        take result exception_positions.new
+        ≡ exc_pos (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now)) 0
+    }
+{
+    split_encode_u32_base(
+        input,
+        n_values,
+        right_bit_width,
+        dict,
+        dict_size,
+        right_parts,
+        left_parts,
+        exceptions,
+        exception_positions,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn duckdb_alprd_split_encode_u32_opt(
+    input: &[u32],
+    n_values: usize,
+    right_bit_width: u8,
+    dict: &[u16; 8],
+    dict_size: usize,
+    right_parts: &mut [u64],
+    left_parts: &mut [u16],
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (16 ≤ right_bit_width)
+        × (right_bit_width < 32)
+        × (dict_size ≤ 8)
+        × (n_values ≤ length input.now)
+        × (n_values ≤ length right_parts.old)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_right { length right_parts.new ≡ length right_parts.old }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures rights {
+        (i : ℕ) → i < n_values
+        → get_or right_parts.new i 0 ≡ split_right right_bit_width (get_or input.now i 0)
+    }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0
+          ≡ first_match_idx (take dict_size dict.now) (split_left right_bit_width (get_or input.now i 0))
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_keys {
+        take result exceptions.new
+        ≡ exc_keys (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_pos {
+        take result exception_positions.new
+        ≡ exc_pos (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now)) 0
+    }
+{
+    split_encode_u32_opt(
+        input,
+        n_values,
+        right_bit_width,
+        dict,
+        dict_size,
+        right_parts,
+        left_parts,
+        exceptions,
+        exception_positions,
+    )
+}

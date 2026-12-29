@@ -1,0 +1,106 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.duckdb_alprd_base.specs use
+    exc_count, exc_keys, exc_pos, first_match_from, first_match_idx, split_left, split_right
+from Rattle.duckdb_alprd_opt.crate.given use
+    encode_left_parts_opt-given, lookup_block16_simd-given, split_encode_u32_opt-given,
+    split_encode_u64_opt-given
+from RattleGenerated.Prelude use drop, length, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub lookup_block16_simd {𝓁} : lookup_block16_simd-given {𝓁, _}
+lookup_block16_simd = record {
+  loop-rem = λ now.
+    (now.rem ≤ now.dict_size)
+    × ((l : ℕ) → l < 16
+        → get_or now.idx l 0 ≡ first_match_from (drop now.rem (take now.dict_size now.dict.now)) (get_or now.keys l 0) now.rem);
+  loop-rem-measure = λ now. now.rem;
+}
+
+abbrev pub encode_left_parts_opt {𝓁} : encode_left_parts_opt-given {𝓁, _}
+encode_left_parts_opt = record {
+  blk = λ now.
+    let active = take now.dict_size now.dict.now in
+    (now.i ≤ now.n_values)
+    × (now.exc_count ≤ now.i)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × (length now.exceptions.old ≡ length now.args.exceptions.old)
+    × (length now.exception_positions.old ≡ length now.args.exception_positions.old)
+    × ((k : ℕ) → k < now.i
+        → get_or now.left_parts.old k 0 ≡ first_match_idx active (get_or now.args.left_parts.old k 0))
+    × ((k : ℕ) → now.i ≤ k → k < now.n_values
+        → get_or now.left_parts.old k 0 ≡ get_or now.args.left_parts.old k 0)
+    × (now.exc_count ≡ exc_count active (take now.i now.args.left_parts.old))
+    × (take now.exc_count now.exceptions.old ≡ exc_keys active (take now.i now.args.left_parts.old))
+    × (take now.exc_count now.exception_positions.old ≡ exc_pos active (take now.i now.args.left_parts.old) 0);
+  blk-measure = λ now. now.n_values - now.i;
+  exc = λ now.
+    let active = take now.dict_size now.dict.now in
+    (now.l ≤ 16)
+    × (now.exc_count ≤ now.i + now.l)
+    × (length now.exceptions.old ≡ length now.args.exceptions.old)
+    × (length now.exception_positions.old ≡ length now.args.exception_positions.old)
+    × (now.exc_count ≡ exc_count active (take (now.i + now.l) now.args.left_parts.old))
+    × (take now.exc_count now.exceptions.old ≡ exc_keys active (take (now.i + now.l) now.args.left_parts.old))
+    × (take now.exc_count now.exception_positions.old ≡ exc_pos active (take (now.i + now.l) now.args.left_parts.old) 0);
+  exc-measure = λ now. 16 - now.l;
+  tail = λ now.
+    let active = take now.dict_size now.dict.now in
+    (now.i ≤ now.n_values)
+    × (now.exc_count ≤ now.i)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × (length now.exceptions.old ≡ length now.args.exceptions.old)
+    × (length now.exception_positions.old ≡ length now.args.exception_positions.old)
+    × ((k : ℕ) → k < now.i
+        → get_or now.left_parts.old k 0 ≡ first_match_idx active (get_or now.args.left_parts.old k 0))
+    × ((k : ℕ) → now.i ≤ k → k < now.n_values
+        → get_or now.left_parts.old k 0 ≡ get_or now.args.left_parts.old k 0)
+    × (now.exc_count ≡ exc_count active (take now.i now.args.left_parts.old))
+    × (take now.exc_count now.exceptions.old ≡ exc_keys active (take now.i now.args.left_parts.old))
+    × (take now.exc_count now.exception_positions.old ≡ exc_pos active (take now.i now.args.left_parts.old) 0);
+  tail-measure = λ now. now.n_values - now.i;
+}
+
+abbrev pub split_encode_u64_opt {𝓁} : split_encode_u64_opt-given {𝓁, _}
+split_encode_u64_opt = record {
+  svec = λ now.
+    (now.i ≤ now.n_values)
+    × (length now.right_parts.old ≡ length now.args.right_parts.old)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × ((k : ℕ) → k < now.i → get_or now.right_parts.old k 0 ≡ split_right now.right_bit_width (get_or now.input.now k 0))
+    × ((k : ℕ) → k < now.i → get_or now.left_parts.old k 0 ≡ split_left now.right_bit_width (get_or now.input.now k 0));
+  svec-measure = λ now. now.n_values - now.i;
+  stail = λ now.
+    (now.i ≤ now.n_values)
+    × (length now.right_parts.old ≡ length now.args.right_parts.old)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × ((k : ℕ) → k < now.i → get_or now.right_parts.old k 0 ≡ split_right now.right_bit_width (get_or now.input.now k 0))
+    × ((k : ℕ) → k < now.i → get_or now.left_parts.old k 0 ≡ split_left now.right_bit_width (get_or now.input.now k 0));
+  stail-measure = λ now. now.n_values - now.i;
+}
+
+abbrev pub split_encode_u32_opt {𝓁} : split_encode_u32_opt-given {𝓁, _}
+split_encode_u32_opt = record {
+  svec = λ now.
+    (now.i ≤ now.n_values)
+    × (length now.right_parts.old ≡ length now.args.right_parts.old)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × ((k : ℕ) → k < now.i → get_or now.right_parts.old k 0 ≡ split_right now.right_bit_width (get_or now.input.now k 0))
+    × ((k : ℕ) → k < now.i → get_or now.left_parts.old k 0 ≡ split_left now.right_bit_width (get_or now.input.now k 0));
+  svec-measure = λ now. now.n_values - now.i;
+  sstore = λ now.
+    (now.j ≤ 8)
+    × (length now.right_parts.old ≡ length now.args.right_parts.old)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × ((k : ℕ) → k < now.i + now.j → get_or now.right_parts.old k 0 ≡ split_right now.right_bit_width (get_or now.input.now k 0))
+    × ((k : ℕ) → k < now.i + now.j → get_or now.left_parts.old k 0 ≡ split_left now.right_bit_width (get_or now.input.now k 0));
+  sstore-measure = λ now. 8 - now.j;
+  stail = λ now.
+    (now.i ≤ now.n_values)
+    × (length now.right_parts.old ≡ length now.args.right_parts.old)
+    × (length now.left_parts.old ≡ length now.args.left_parts.old)
+    × ((k : ℕ) → k < now.i → get_or now.right_parts.old k 0 ≡ split_right now.right_bit_width (get_or now.input.now k 0))
+    × ((k : ℕ) → k < now.i → get_or now.left_parts.old k 0 ≡ split_left now.right_bit_width (get_or now.input.now k 0));
+  stail-measure = λ now. now.n_values - now.i;
+}

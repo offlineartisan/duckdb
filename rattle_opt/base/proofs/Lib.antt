@@ -1,0 +1,248 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
+from Rattle.dsp_core.specs.Lemmas.SortSearch use first_match_idx_is_first, is_first_match_eq_spec
+from Rattle.duckdb_alprd_base.crate.needs use
+    encode_left_parts_base-loop-i-preserved-goal, lookup_dict8_base-returns-then-dict-key-goal,
+    split_encode_u32_base-cast-left_parts-goal, split_encode_u32_base-loop-i-preserved-goal,
+    split_encode_u32_base-returns-clause-exc_cnt-goal,
+    split_encode_u32_base-returns-clause-exc_keys-goal,
+    split_encode_u32_base-returns-clause-exc_pos-goal,
+    split_encode_u64_base-cast-left_parts-goal, split_encode_u64_base-loop-i-preserved-goal,
+    split_encode_u64_base-returns-clause-exc_cnt-goal,
+    split_encode_u64_base-returns-clause-exc_keys-goal,
+    split_encode_u64_base-returns-clause-exc_pos-goal
+from Rattle.duckdb_alprd_base.specs use
+    IsFirstMatch, exc_count, exc_keys, exc_pos, first_match_idx, split_left, split_lefts, split_right
+from Rattle.duckdb_alprd_base.specs.Lemmas use
+    exc_count-append, exc_keys-append, exc_pos-append, pow2-lt-64, shr-fits-u16-32, shr-fits-u16-64,
+    take-eq-split_lefts, take-set-above, take-set-eq, take-suc
+from RattleGenerated.Prelude use
+    [], inl, inr, length, take, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use elements, get_elem?-eq-get_or, get_or, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, ◌∙◌
+
+pub ruleset default_tactic =
+    (auto, with_elements, with_lists, with_powers, append-nil, append_assoc,
+     exc_count-append, exc_keys-append, exc_pos-append, take-suc, take-set-eq, take-set-above,
+     first_match_idx_is_first, is_first_match_eq_spec)
+
+pub lookup_dict8_base-returns-then-dict-key {𝓁} : lookup_dict8_base-returns-then-dict-key-goal {𝓁}
+lookup_dict8_base-returns-then-dict-key known =
+    let xs = take known.args.dict_size known.args.dict.now in
+    let hlen : length xs ≡ known.args.dict_size = grind only (known.requires, known.ranges.dict-length, lengths) in
+    let hle : known.loop-j.j ≤ length xs = omega only (known.loop-j-test.is, hlen) in
+    let hhit : known.loop-j.j < length xs → get_or xs known.loop-j.j 0 ≡ known.args.key =
+        λ _. grind only (known.loop-j-test.is, known.element-dict.is, known.if-dict-key.is, get_elem?-eq-get_or, elements) in
+    let hprev : (p : ℕ) → p < known.loop-j.j → get_or xs p 0 ≢ known.args.key =
+        λ p hp.
+            let hlt : p < known.args.dict_size = omega only (hp, known.loop-j-test.is) in
+            let hget : get_or xs p 0 ≡ get_or known.args.dict.now p 0 = grind only (hlt, elements) in
+            let hne = known.loop-j.invariant.1 p hp in
+            grind only (hget, hne) in
+    is_first_match_eq_spec xs known.args.key known.loop-j.j (hle, hhit, hprev)
+
+pub encode_left_parts_base-loop-i-preserved {𝓁} : encode_left_parts_base-loop-i-preserved-goal {𝓁}
+encode_left_parts_base-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let active = take known.args.dict_size known.args.dict.now in
+    let hlen_active : length active ≡ known.args.dict_size =
+        grind only (known.requires, known.ranges.dict-length, lengths) in
+    let hkey_old : known.element-left_parts.value ≡ get_or known.args.left_parts.old known.loop-i.i 0 =
+        let h1 = inv.6 known.loop-i.i omega known.loop-i-test.is in
+        grind only (known.element-left_parts.is, h1, get_elem?-eq-get_or, elements) in
+    let hidx_eq : known.lookup_dict8_base-idx.result ≡ first_match_idx active (get_or known.args.left_parts.old known.loop-i.i 0) =
+        grind only (known.lookup_dict8_base-idx.ensures.value, hkey_old) in
+    let hidx_le : known.lookup_dict8_base-idx.result ≤ known.args.dict_size =
+        let hf = first_match_idx_is_first active (get_or known.args.left_parts.old known.loop-i.i 0) in
+        omega only (hf.0, hlen_active, hidx_eq) in
+    let htake_step : take known.i.result known.args.left_parts.old ≡ take known.loop-i.i known.args.left_parts.old ++ [ get_or known.args.left_parts.old known.loop-i.i 0 ] =
+        let hnext : known.i.result ≡ suc known.loop-i.i = omega only known.i.is in
+        let hlt : known.loop-i.i < length known.args.left_parts.old = omega only (known.loop-i-test.is, known.requires) in
+        ap (λ n. take n known.args.left_parts.old) hnext ∙ take-suc known.loop-i.i known.args.left_parts.old 0 hlt in
+    let hlen_take_i : length (take known.loop-i.i known.args.left_parts.old) ≡ known.loop-i.i =
+        grind only (known.loop-i-test.is, known.requires, lengths) in
+    let hmapped : (k : ℕ) → k < known.i.result → get_or (set known.loop-i.left_parts known.loop-i.i known.lookup_dict8_base-idx.result) k 0 ≡ first_match_idx active (get_or known.args.left_parts.old k 0) =
+        λ k hk.
+            let cases : (k < known.loop-i.i) ⊎ (k ≡ known.loop-i.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ let hprev = inv.5 k lt in grind only (hprev, lt, elements)
+            | inr eq ↦ grind only (eq, hidx_eq, known.loop-i-test.is, known.requires, inv.2, elements)
+            ] in
+    let hrem : (k : ℕ) → known.i.result ≤ k → k < known.args.n_values → get_or (set known.loop-i.left_parts known.loop-i.i known.lookup_dict8_base-idx.result) k 0 ≡ get_or known.args.left_parts.old k 0 =
+        λ k hge hlt.
+            let hprev = inv.6 k (omega only (hge, known.i.is)) hlt in
+            grind only (hprev, hge, known.i.is, elements) in
+    elim known.if-idx-dict_size.branch [
+      inl way ↦
+        let heq_ds : first_match_idx active (get_or known.args.left_parts.old known.loop-i.i 0) ≡ length active =
+            omega only (way.if-idx-dict_size.is, hidx_le, hidx_eq, hlen_active) in
+        let hcnt : known.if-idx-dict_size.exc_count ≡ exc_count active (take known.i.result known.args.left_parts.old) =
+            let h1 = exc_count-append active (take known.loop-i.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.loop-i.i 0 ] in
+            grind only (way.exc_count-is, way.exc_count.is, inv.7, htake_step, h1, heq_ds) in
+        let hkeys : take known.if-idx-dict_size.exc_count known.if-idx-dict_size.exceptions ≡ exc_keys active (take known.i.result known.args.left_parts.old) =
+            let hlt_e : known.loop-i.exc_count < length known.loop-i.exceptions =
+                omega only (inv.1, known.loop-i-test.is, known.requires, inv.3) in
+            let hsuc : known.if-idx-dict_size.exc_count ≡ suc known.loop-i.exc_count =
+                omega only (way.exc_count-is, way.exc_count.is) in
+            let hts = ap (λ n. take n known.if-idx-dict_size.exceptions) hsuc
+                ∙ ap (take (suc known.loop-i.exc_count)) way.exceptions-is
+                ∙ take-set-eq known.loop-i.exc_count known.loop-i.exceptions known.element-left_parts.value 0 hlt_e in
+            let h2 = exc_keys-append active (take known.loop-i.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.loop-i.i 0 ] in
+            grind only (hts, inv.8, hkey_old, htake_step, h2, heq_ds, append-nil) in
+        let hpos : take known.if-idx-dict_size.exc_count known.if-idx-dict_size.exception_positions ≡ exc_pos active (take known.i.result known.args.left_parts.old) 0 =
+            let hlt_p : known.loop-i.exc_count < length known.loop-i.exception_positions =
+                omega only (inv.1, known.loop-i-test.is, known.requires, inv.4) in
+            let hsuc : known.if-idx-dict_size.exc_count ≡ suc known.loop-i.exc_count =
+                omega only (way.exc_count-is, way.exc_count.is) in
+            let hts = ap (λ n. take n known.if-idx-dict_size.exception_positions) hsuc
+                ∙ ap (take (suc known.loop-i.exc_count)) way.exception_positions-is
+                ∙ take-set-eq known.loop-i.exc_count known.loop-i.exception_positions known.loop-i.i 0 hlt_p in
+            let h3 = exc_pos-append active (take known.loop-i.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.loop-i.i 0 ] 0 in
+            grind only (hts, inv.9, htake_step, h3, hlen_take_i, heq_ds, append-nil) in
+        (omega only (known.loop-i-test.is, known.i.is),
+         omega only (inv.1, way.exc_count-is, way.exc_count.is, known.i.is),
+         grind only (inv.2, lengths),
+         grind only (inv.3, way.exceptions-is, lengths),
+         grind only (inv.4, way.exception_positions-is, lengths),
+         hmapped, hrem, hcnt, hkeys, hpos)
+    | inr way ↦
+        let hlt_ds : first_match_idx active (get_or known.args.left_parts.old known.loop-i.i 0) < length active =
+            omega only (way.if-idx-dict_size.is, hidx_eq, hlen_active) in
+        let hcnt : known.if-idx-dict_size.exc_count ≡ exc_count active (take known.i.result known.args.left_parts.old) =
+            let h1 = exc_count-append active (take known.loop-i.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.loop-i.i 0 ] in
+            grind only (way.exc_count-is, inv.7, htake_step, h1, hlt_ds) in
+        let hkeys : take known.if-idx-dict_size.exc_count known.if-idx-dict_size.exceptions ≡ exc_keys active (take known.i.result known.args.left_parts.old) =
+            let h2 = exc_keys-append active (take known.loop-i.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.loop-i.i 0 ] in
+            grind only (way.exc_count-is, way.exceptions-is, inv.8, htake_step, h2, hlt_ds, append-nil) in
+        let hpos : take known.if-idx-dict_size.exc_count known.if-idx-dict_size.exception_positions ≡ exc_pos active (take known.i.result known.args.left_parts.old) 0 =
+            let h3 = exc_pos-append active (take known.loop-i.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.loop-i.i 0 ] 0 in
+            grind only (way.exc_count-is, way.exception_positions-is, inv.9, htake_step, h3, hlen_take_i, hlt_ds, append-nil) in
+        (omega only (known.loop-i-test.is, known.i.is),
+         omega only (inv.1, way.exc_count-is, known.i.is),
+         grind only (inv.2, lengths),
+         grind only (inv.3, way.exceptions-is),
+         grind only (inv.4, way.exception_positions-is),
+         hmapped, hrem, hcnt, hkeys, hpos)
+    ]
+
+pub split_encode_u64_base-cast-left_parts {𝓁} : split_encode_u64_base-cast-left_parts-goal {𝓁}
+split_encode_u64_base-cast-left_parts known =
+    let hrbw : 48 ≤ known.rbw.result = omega only (known.requires, known.rbw.is) in
+    shr-fits-u16-64 known.element-input.value known.rbw.result known.ranges-tmp.tmp hrbw
+
+pub split_encode_u64_base-loop-i-preserved {𝓁} : split_encode_u64_base-loop-i-preserved-goal {𝓁}
+split_encode_u64_base-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let hlt64 = pow2-lt-64 known.args.right_bit_width (omega only known.requires) in
+    let hmask : known.right_mask.result ≡ 2 ^ known.args.right_bit_width - 1 =
+        grind only (known.right_mask.is, known.rbw.is, hlt64) in
+    let hget : known.element-input.value ≡ get_or known.args.input.now known.loop-i.i 0 =
+        grind only (known.element-input.is, get_elem?-eq-get_or, elements) in
+    let hr : (k : ℕ) → k < known.i.result → get_or (set known.loop-i.right_parts known.loop-i.i (bit_and known.element-input.value known.right_mask.result)) k 0 ≡ split_right known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.loop-i.i) ⊎ (k ≡ known.loop-i.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ let hprev = inv.3 k lt in grind only (hprev, lt, elements)
+            | inr eq ↦ grind only (eq, hmask, hget, known.loop-i-test.is, known.requires, inv.1, elements)
+            ] in
+    let hl : (k : ℕ) → k < known.i.result → get_or (set known.loop-i.left_parts known.loop-i.i (known.element-input.value / 2 ^ known.rbw.result)) k 0 ≡ split_left known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.loop-i.i) ⊎ (k ≡ known.loop-i.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ let hprev = inv.4 k lt in grind only (hprev, lt, elements)
+            | inr eq ↦ grind only (eq, known.rbw.is, hget, known.loop-i-test.is, known.requires, inv.2, elements)
+            ] in
+    (omega only (known.loop-i-test.is, known.i.is),
+     grind only (inv.1, lengths),
+     grind only (inv.2, lengths),
+     hr, hl)
+
+pub split_encode_u64_base-returns-clause-exc_cnt {𝓁} : split_encode_u64_base-returns-clause-exc_cnt-goal {𝓁}
+split_encode_u64_base-returns-clause-exc_cnt known =
+    let inv = known.loop-i.invariant in
+    let heq_n : known.loop-i.i ≡ known.args.n_values = omega only (inv.0, known.loop-i-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.loop-i.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_base.ensures.exc_cnt, hlist)
+
+pub split_encode_u64_base-returns-clause-exc_keys {𝓁} : split_encode_u64_base-returns-clause-exc_keys-goal {𝓁}
+split_encode_u64_base-returns-clause-exc_keys known =
+    let inv = known.loop-i.invariant in
+    let heq_n : known.loop-i.i ≡ known.args.n_values = omega only (inv.0, known.loop-i-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.loop-i.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_base.ensures.exc_keys, known.end-exceptions, hlist)
+
+pub split_encode_u64_base-returns-clause-exc_pos {𝓁} : split_encode_u64_base-returns-clause-exc_pos-goal {𝓁}
+split_encode_u64_base-returns-clause-exc_pos known =
+    let inv = known.loop-i.invariant in
+    let heq_n : known.loop-i.i ≡ known.args.n_values = omega only (inv.0, known.loop-i-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.loop-i.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_base.ensures.exc_pos, known.end-exception_positions, hlist)
+
+pub split_encode_u32_base-cast-left_parts {𝓁} : split_encode_u32_base-cast-left_parts-goal {𝓁}
+split_encode_u32_base-cast-left_parts known =
+    let hrbw : 16 ≤ known.rbw.result = omega only (known.requires, known.rbw.is) in
+    shr-fits-u16-32 known.element-input.value known.rbw.result known.ranges-tmp.tmp hrbw
+
+pub split_encode_u32_base-loop-i-preserved {𝓁} : split_encode_u32_base-loop-i-preserved-goal {𝓁}
+split_encode_u32_base-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let hlt64 = pow2-lt-64 known.args.right_bit_width (omega only known.requires) in
+    let hmask : known.right_mask.result ≡ 2 ^ known.args.right_bit_width - 1 =
+        grind only (known.right_mask.is, known.rbw.is, hlt64) in
+    let hget : known.element-input.value ≡ get_or known.args.input.now known.loop-i.i 0 =
+        grind only (known.element-input.is, get_elem?-eq-get_or, elements) in
+    let hr : (k : ℕ) → k < known.i.result → get_or (set known.loop-i.right_parts known.loop-i.i (bit_and known.element-input.value known.right_mask.result)) k 0 ≡ split_right known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.loop-i.i) ⊎ (k ≡ known.loop-i.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ let hprev = inv.3 k lt in grind only (hprev, lt, elements)
+            | inr eq ↦ grind only (eq, hmask, hget, known.loop-i-test.is, known.requires, inv.1, elements)
+            ] in
+    let hl : (k : ℕ) → k < known.i.result → get_or (set known.loop-i.left_parts known.loop-i.i (known.element-input.value / 2 ^ known.rbw.result)) k 0 ≡ split_left known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.loop-i.i) ⊎ (k ≡ known.loop-i.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ let hprev = inv.4 k lt in grind only (hprev, lt, elements)
+            | inr eq ↦ grind only (eq, known.rbw.is, hget, known.loop-i-test.is, known.requires, inv.2, elements)
+            ] in
+    (omega only (known.loop-i-test.is, known.i.is),
+     grind only (inv.1, lengths),
+     grind only (inv.2, lengths),
+     hr, hl)
+
+pub split_encode_u32_base-returns-clause-exc_cnt {𝓁} : split_encode_u32_base-returns-clause-exc_cnt-goal {𝓁}
+split_encode_u32_base-returns-clause-exc_cnt known =
+    let inv = known.loop-i.invariant in
+    let heq_n : known.loop-i.i ≡ known.args.n_values = omega only (inv.0, known.loop-i-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.loop-i.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_base.ensures.exc_cnt, hlist)
+
+pub split_encode_u32_base-returns-clause-exc_keys {𝓁} : split_encode_u32_base-returns-clause-exc_keys-goal {𝓁}
+split_encode_u32_base-returns-clause-exc_keys known =
+    let inv = known.loop-i.invariant in
+    let heq_n : known.loop-i.i ≡ known.args.n_values = omega only (inv.0, known.loop-i-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.loop-i.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_base.ensures.exc_keys, known.end-exceptions, hlist)
+
+pub split_encode_u32_base-returns-clause-exc_pos {𝓁} : split_encode_u32_base-returns-clause-exc_pos-goal {𝓁}
+split_encode_u32_base-returns-clause-exc_pos known =
+    let inv = known.loop-i.invariant in
+    let heq_n : known.loop-i.i ≡ known.args.n_values = omega only (inv.0, known.loop-i-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.loop-i.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_base.ensures.exc_pos, known.end-exception_positions, hlist)

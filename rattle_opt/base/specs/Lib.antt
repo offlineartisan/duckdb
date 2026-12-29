@@ -1,0 +1,37 @@
+-- SPDX-License-Identifier: MIT
+-- Exact integer specifications for DuckDB ALPRD 8-entry left-part dictionary lookup,
+-- exception gathering, and floating-point bit splitting.
+-- Reuses `first_match_from`, `first_match_idx`, and `IsFirstMatch` from `@rattle_dsp_proofs//dsp_core`.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+pub from Rattle.dsp_core.specs.SortSearch use IsFirstMatch, first_match_from, first_match_idx
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+pub mod Lemmas
+
+abbrev pub exc_count : List ℕ → List ℕ → ℕ
+exc_count _ [] = 0
+exc_count dict (k ∷ rest) =
+    cond (eqb (first_match_idx dict k) (length dict)) 1 0 + exc_count dict rest
+
+abbrev pub exc_keys : List ℕ → List ℕ → List ℕ
+exc_keys _ [] = []
+exc_keys dict (k ∷ rest) =
+    cond (eqb (first_match_idx dict k) (length dict)) [ k ] [] ++ exc_keys dict rest
+
+abbrev pub exc_pos : List ℕ → List ℕ → ℕ → List ℕ
+exc_pos _ [] _ = []
+exc_pos dict (k ∷ rest) pos =
+    cond (eqb (first_match_idx dict k) (length dict)) [ pos ] [] ++ exc_pos dict rest (suc pos)
+
+abbrev pub split_right : ℕ → ℕ → ℕ
+split_right rbw x = bit_and x (2 ^ rbw - 1)
+
+abbrev pub split_left : ℕ → ℕ → ℕ
+split_left rbw x = x / 2 ^ rbw
+
+abbrev pub split_lefts : ℕ → List ℕ → List ℕ
+split_lefts rbw = map (split_left rbw)

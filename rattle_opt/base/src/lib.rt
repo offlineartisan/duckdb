@@ -1,0 +1,218 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified scalar baseline (`rattle-base`) for DuckDB ALPRD 8-entry dictionary
+//! lookup, left-part encoding, and value splitting.
+
+ghost { from native.List use get_or };
+
+/// Scalar linear scan of the first `dict_size` entries (`dict_size <= 8`) of `dict`.
+/// Returns the smallest index `j < dict_size` with `dict[j] == key`, or `dict_size` on miss.
+pub fn lookup_dict8_base(dict: &[u16; 8], dict_size: usize, key: u16) -> u16
+    requires { dict_size ≤ 8 }
+    ensures { result ≡ specs.first_match_idx (take dict_size dict.now) key }
+{
+    let mut j: usize = 0;
+    while j < dict_size {
+        if dict[j] == key {
+            return j as u16;
+        }
+        j += 1;
+    }
+    dict_size as u16
+}
+
+/// Scalar dictionary encoding of `left_parts[0..n_values]` in place, collecting
+/// unmatched keys and their positions into `exceptions` and `exception_positions`.
+pub fn encode_left_parts_base(
+    left_parts: &mut [u16],
+    n_values: usize,
+    dict: &[u16; 8],
+    dict_size: usize,
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (dict_size ≤ 8)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0 ≡ specs.first_match_idx (take dict_size dict.now) (get_or left_parts.old i 0)
+    }
+    ensures exc_cnt {
+        result ≡ specs.exc_count (take dict_size dict.now) (take n_values left_parts.old)
+    }
+    ensures exc_keys {
+        take result exceptions.new ≡ specs.exc_keys (take dict_size dict.now) (take n_values left_parts.old)
+    }
+    ensures exc_pos {
+        take result exception_positions.new ≡ specs.exc_pos (take dict_size dict.now) (take n_values left_parts.old) 0
+    }
+{
+    let mut exc_count: usize = 0;
+    let mut i: usize = 0;
+    while i < n_values {
+        let key = left_parts[i];
+        let idx = lookup_dict8_base(dict, dict_size, key);
+        left_parts[i] = idx;
+        if (idx as usize) >= dict_size {
+            exceptions[exc_count] = key;
+            exception_positions[exc_count] = i as u16;
+            exc_count += 1;
+        }
+        i += 1;
+    }
+    exc_count
+}
+
+/// Scalar split + dictionary encode for 64-bit (`double`) ALPRD vectors.
+pub fn split_encode_u64_base(
+    input: &[u64],
+    n_values: usize,
+    right_bit_width: u8,
+    dict: &[u16; 8],
+    dict_size: usize,
+    right_parts: &mut [u64],
+    left_parts: &mut [u16],
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (48 ≤ right_bit_width)
+        × (right_bit_width < 64)
+        × (dict_size ≤ 8)
+        × (n_values ≤ length input.now)
+        × (n_values ≤ length right_parts.old)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_right { length right_parts.new ≡ length right_parts.old }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures rights {
+        (i : ℕ) → i < n_values
+        → get_or right_parts.new i 0 ≡ specs.split_right right_bit_width (get_or input.now i 0)
+    }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0
+          ≡ specs.first_match_idx (take dict_size dict.now) (specs.split_left right_bit_width (get_or input.now i 0))
+    }
+    ensures exc_cnt {
+        result ≡ specs.exc_count (take dict_size dict.now) (specs.split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_keys {
+        take result exceptions.new
+        ≡ specs.exc_keys (take dict_size dict.now) (specs.split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_pos {
+        take result exception_positions.new
+        ≡ specs.exc_pos (take dict_size dict.now) (specs.split_lefts right_bit_width (take n_values input.now)) 0
+    }
+{
+    let rbw = right_bit_width as u32;
+    let right_mask: u64 = (1u64 << rbw) - 1u64;
+    let mut i: usize = 0;
+    while i < n_values {
+        let tmp = input[i];
+        right_parts[i] = tmp & right_mask;
+        left_parts[i] = (tmp >> rbw) as u16;
+        i += 1;
+    }
+    encode_left_parts_base(left_parts, n_values, dict, dict_size, exceptions, exception_positions)
+}
+
+/// Scalar split + dictionary encode for 32-bit (`float`) ALPRD vectors.
+pub fn split_encode_u32_base(
+    input: &[u32],
+    n_values: usize,
+    right_bit_width: u8,
+    dict: &[u16; 8],
+    dict_size: usize,
+    right_parts: &mut [u64],
+    left_parts: &mut [u16],
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (16 ≤ right_bit_width)
+        × (right_bit_width < 32)
+        × (dict_size ≤ 8)
+        × (n_values ≤ length input.now)
+        × (n_values ≤ length right_parts.old)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_right { length right_parts.new ≡ length right_parts.old }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures rights {
+        (i : ℕ) → i < n_values
+        → get_or right_parts.new i 0 ≡ specs.split_right right_bit_width (get_or input.now i 0)
+    }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0
+          ≡ specs.first_match_idx (take dict_size dict.now) (specs.split_left right_bit_width (get_or input.now i 0))
+    }
+    ensures exc_cnt {
+        result ≡ specs.exc_count (take dict_size dict.now) (specs.split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_keys {
+        take result exceptions.new
+        ≡ specs.exc_keys (take dict_size dict.now) (specs.split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_pos {
+        take result exception_positions.new
+        ≡ specs.exc_pos (take dict_size dict.now) (specs.split_lefts right_bit_width (take n_values input.now)) 0
+    }
+{
+    let rbw = right_bit_width as u32;
+    let right_mask: u64 = (1u64 << rbw) - 1u64;
+    let mut i: usize = 0;
+    while i < n_values {
+        let tmp = input[i];
+        right_parts[i] = (tmp as u64) & right_mask;
+        left_parts[i] = (tmp >> rbw) as u16;
+        i += 1;
+    }
+    encode_left_parts_base(left_parts, n_values, dict, dict_size, exceptions, exception_positions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lookup_and_encode_base()
+        panics_only_if { ⊤ }
+    {
+        let dict: [u16; 8] = [10, 20, 30, 0, 0, 0, 0, 0];
+        assert!(lookup_dict8_base(&dict, 3, 10) == 0);
+        assert!(lookup_dict8_base(&dict, 3, 30) == 2);
+        assert!(lookup_dict8_base(&dict, 3, 0) == 3); // zero-pad must NOT match!
+        assert!(lookup_dict8_base(&dict, 0, 10) == 0);
+
+        let mut left = [10u16, 0u16, 30u16, 99u16, 20u16];
+        let mut exc = [0u16; 5];
+        let mut pos = [0u16; 5];
+        let cnt = encode_left_parts_base(&mut left, 5, &dict, 3, &mut exc, &mut pos);
+        assert!(cnt == 2);
+        assert!(left == [0, 3, 2, 3, 1]);
+        assert!(exc[0] == 0 && exc[1] == 99);
+        assert!(pos[0] == 1 && pos[1] == 3);
+    }
+}

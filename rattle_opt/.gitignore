@@ -1,0 +1,6 @@
+bazel-*
+build/
+*.o
+*.su
+*.so
+!oracle/*.bin

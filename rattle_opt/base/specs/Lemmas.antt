@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: MIT
+-- Shared helper lemmas for DuckDB ALPRD Rattle proofs (`base` and `opt`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.duckdb_alprd_base.specs use exc_count, exc_keys, exc_pos, split_left, split_lefts
+from RattleGenerated.Prelude use [], inl, inr, length, take, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use elements, get_or, lengths, set
+from native.Nat use pow-suc
+from std.List use List, append_assoc, map
+from std.Path use ap, refl, ◌∙◌
+
+pub exc_count-append : (d xs ys : List ℕ) → exc_count d (xs ++ ys) ≡ exc_count d xs + exc_count d ys
+exc_count-append _ [] _ = omega
+exc_count-append d (x ∷ xs) ys = grind (exc_count-append d xs ys)
+
+pub exc_keys-append : (d xs ys : List ℕ) → exc_keys d (xs ++ ys) ≡ exc_keys d xs ++ exc_keys d ys
+exc_keys-append _ [] _ = refl
+exc_keys-append d (x ∷ xs) ys = grind (append_assoc, exc_keys-append d xs ys)
+
+pub exc_pos-append : (d xs ys : List ℕ) (p : ℕ) → exc_pos d (xs ++ ys) p ≡ exc_pos d xs p ++ exc_pos d ys (p + length xs)
+exc_pos-append _ [] ys p = ap (exc_pos _ ys) omega
+exc_pos-append d (x ∷ xs) ys p =
+    let ih = exc_pos-append d xs ys (suc p) in
+    let hidx : suc p + length xs ≡ p + length (x ∷ xs) = omega in
+    grind (append_assoc, ih, hidx)
+
+pub take-suc : {A : Type 0} (n : ℕ) (xs : List A) (d : A) → n < length xs → take (suc n) xs ≡ take n xs ++ [ get_or xs n d ]
+take-suc zero [] _ h = absurd (omega only h)
+take-suc zero (x ∷ _) _ _ = refl
+take-suc (suc n) [] _ h = absurd (omega only h)
+take-suc (suc n) (x ∷ xs) d h = ap (λ r. x ∷ r) (take-suc n xs d (omega only h))
+
+pub take-set-eq : {A : Type 0} (n : ℕ) (xs : List A) (v d : A)
+    → n < length xs
+    → take (suc n) (set xs n v) ≡ take n xs ++ [ v ]
+take-set-eq zero [] _ _ h = absurd (omega only h)
+take-set-eq zero (_ ∷ _) _ _ _ = refl
+take-set-eq (suc n) [] _ _ h = absurd (omega only h)
+take-set-eq (suc n) (x ∷ xs) v d h = ap (λ r. x ∷ r) (take-set-eq n xs v d (omega only h))
+
+pub take-set-above : {A : Type 0} (n k : ℕ) (xs : List A) (v : A)
+    → n ≤ k
+    → take n (set xs k v) ≡ take n xs
+take-set-above zero _ _ _ _ = refl
+take-set-above (suc _) _ [] _ _ = refl
+take-set-above (suc _) zero (_ ∷ _) _ h = absurd (omega only h)
+take-set-above (suc n) (suc k) (x ∷ xs) v h = ap (λ r. x ∷ r) (take-set-above n k xs v (omega only h))
+
+pub list-ext-get_or : {A : Type 0} (xs ys : List A) (d : A)
+    → length xs ≡ length ys
+    → ((i : ℕ) → i < length xs → get_or xs i d ≡ get_or ys i d)
+    → xs ≡ ys
+list-ext-get_or [] [] _ _ _ = refl
+list-ext-get_or [] (_ ∷ _) _ hl _ = absurd (omega only hl)
+list-ext-get_or (_ ∷ _) [] _ hl _ = absurd (omega only hl)
+list-ext-get_or (x ∷ xs) (y ∷ ys) d hl heq =
+    let h0 : x ≡ y = heq 0 omega in
+    let htail : xs ≡ ys = list-ext-get_or xs ys d (omega only hl) (λ i hi. heq (suc i) (omega only hi)) in
+    grind only (h0, htail)
+
+pub get_or-map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (da : A) (db : B)
+    → i < length xs
+    → get_or (map f xs) i db ≡ f (get_or xs i da)
+get_or-map _ [] _ _ _ h = absurd (omega only h)
+get_or-map _ (_ ∷ _) zero _ _ _ = refl
+get_or-map f (_ ∷ xs) (suc i) da db h = get_or-map f xs i da db (omega only h)
+
+pub length-map : {A B : Type 0} (f : A → B) (xs : List A) → length (map f xs) ≡ length xs
+length-map _ [] = refl
+length-map f (_ ∷ xs) = ap suc (length-map f xs)
+
+pub take-eq-split_lefts :
+    (rbw n : ℕ) (lefts inputs : List ℕ)
+    → n ≤ length lefts → n ≤ length inputs
+    → ((k : ℕ) → k < n → get_or lefts k 0 ≡ split_left rbw (get_or inputs k 0))
+    → take n lefts ≡ split_lefts rbw (take n inputs)
+take-eq-split_lefts rbw n lefts inputs hl hi heq =
+    let hlen_l : length (take n lefts) ≡ n = grind only (hl, lengths) in
+    let hlen_i : length (take n inputs) ≡ n = grind only (hi, lengths) in
+    let hlen_r : length (split_lefts rbw (take n inputs)) ≡ n =
+        length-map (split_left rbw) (take n inputs) ∙ hlen_i in
+    list-ext-get_or (take n lefts) (split_lefts rbw (take n inputs)) 0 (omega only (hlen_l, hlen_r))
+        (λ k hk.
+            let hkn : k < n = omega only (hk, hlen_l) in
+            let h1 : get_or (take n lefts) k 0 ≡ get_or lefts k 0 = grind only (hkn, elements) in
+            let h2 : get_or (take n inputs) k 0 ≡ get_or inputs k 0 = grind only (hkn, elements) in
+            let h3 : get_or (split_lefts rbw (take n inputs)) k 0 ≡ split_left rbw (get_or (take n inputs) k 0) =
+                get_or-map (split_left rbw) (take n inputs) k 0 0 (omega only (hkn, hlen_i)) in
+            let h4 = heq k hkn in
+            grind only (h1, h2, h3, h4))
+
+pub pow2-mono : (a b : ℕ) → a ≤ b → 2 ^ a ≤ 2 ^ b
+pow2-mono a zero h = let hz : a ≡ 0 = omega only h in rw hz omega
+pow2-mono a (suc b) h =
+    let cases : (a ≤ b) ⊎ (a ≡ suc b) = omega only h in
+    elim cases [
+      inl le ↦ let ih = pow2-mono a b le in omega only (ih, pow-suc 2 b)
+    | inr eq ↦ rw eq omega
+    ]
+
+pub pow2-lt-64 : (rbw : ℕ) → rbw < 64 → 2 ^ rbw < 2 ^ 64
+pow2-lt-64 rbw h =
+    let h1 : 2 ^ suc rbw ≤ 2 ^ 64 = pow2-mono (suc rbw) 64 (omega only h) in
+    omega only (h1, pow-suc 2 rbw)
+
+pub pow2-lt-32 : (rbw : ℕ) → rbw < 32 → 2 ^ rbw < 2 ^ 32
+pow2-lt-32 rbw h =
+    let h1 : 2 ^ suc rbw ≤ 2 ^ 32 = pow2-mono (suc rbw) 32 (omega only h) in
+    omega only (h1, pow-suc 2 rbw)
+
+pub shr-fits-u16-64 : (x rbw : ℕ) → x < 2 ^ 64 → 48 ≤ rbw → x / 2 ^ rbw < 2 ^ 16
+shr-fits-u16-64 x rbw hx hrbw =
+    let hpow : 2 ^ 48 ≤ 2 ^ rbw = pow2-mono 48 rbw hrbw in
+    let hmul : x < 65536 * 2 ^ rbw = omega only (hx, hpow) in
+    grind only (hmul, hpow)
+
+pub shr-fits-u16-32 : (x rbw : ℕ) → x < 2 ^ 32 → 16 ≤ rbw → x / 2 ^ rbw < 2 ^ 16
+shr-fits-u16-32 x rbw hx hrbw =
+    let hpow : 2 ^ 16 ≤ 2 ^ rbw = pow2-mono 16 rbw hrbw in
+    let hmul : x < 65536 * 2 ^ rbw = omega only (hx, hpow) in
+    grind only (hmul, hpow)

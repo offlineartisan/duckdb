@@ -1,0 +1,340 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified SIMD (`rattle-opt`) kernels for DuckDB ALPRD 8-entry dictionary
+//! lookup, 16-lane AVX2 vertical dictionary encoding, and vectorized splitting.
+
+use core::simd::prelude::*;
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use dsp_core::{load_u32x8, load_u64x4, store_u64x4};
+
+ghost { from Rattle.duckdb_alprd_base.specs use exc_count, exc_keys, exc_pos, first_match_from, first_match_idx, split_left, split_lefts, split_right };
+ghost { from native.List use get_or };
+
+#[inline(always)]
+fn load_u16x16(s: &[u16], off: usize) -> u16x16
+    requires { off + 16 ≤ length s.now }
+    ensures value { (l : ℕ) → l < 16 → get_or result l 0 ≡ get_or s.now (off + l) 0 }
+{
+    u16x16::from_array(copy_chunk_at::<u16, 16>(s, off))
+}
+
+#[inline(always)]
+fn store_u16x16(s: &mut [u16], off: usize, v: u16x16)
+    requires { off + 16 ≤ length s.old }
+    ensures len { length s.new ≡ length s.old }
+    ensures inside { (l : ℕ) → l < 16 → get_or s.new (off + l) 0 ≡ get_or v l 0 }
+    ensures before { (k : ℕ) → k < off → get_or s.new k 0 ≡ get_or s.old k 0 }
+    ensures after { (k : ℕ) → off + 16 ≤ k → get_or s.new k 0 ≡ get_or s.old k 0 }
+{
+    *chunk_at_mut::<u16, 16>(s, off) = v.to_array();
+}
+
+/// 8-lane SIMD (`u16x8`) single-key lookup into `dict[0..dict_size]` (`dict_size <= 8`).
+/// Compares all 8 lanes in parallel (`pcmpeqw`), masks to active lanes `< dict_size`,
+/// and extracts the lowest matching lane via `first_set()` (`pmovmskb` + `tzcnt`).
+#[inline(always)]
+pub fn lookup_dict8_simd(dict: &[u16; 8], dict_size: usize, key: u16) -> u16
+    requires { dict_size ≤ 8 }
+    ensures { result ≡ first_match_idx (take dict_size dict.now) key }
+{
+    let dict_vec = u16x8::from_array(*dict);
+    let valid_bits: u64 = (1u64 << (dict_size as u32)) - 1u64;
+    let valid_mask = mask16x8::from_bitmask(valid_bits);
+    let eq_mask = dict_vec.simd_eq(u16x8::splat(key)) & valid_mask;
+    match eq_mask.first_set() {
+        Some(idx) => idx as u16,
+        None => dict_size as u16,
+    }
+}
+
+/// 16-lane AVX2 (`u16x16`) vertical dictionary lookup across 16 keys simultaneously.
+/// Scans `dict` from `dict_size - 1` down to `0` using `simd_eq` + `select`, guaranteeing
+/// exact `first_match_idx` for every lane in `0..16` with `dict_size` vector comparisons.
+#[inline(always)]
+pub fn lookup_block16_simd(keys: u16x16, dict: &[u16; 8], dict_size: usize) -> u16x16
+    requires { dict_size ≤ 8 }
+    ensures lanes {
+        (l : ℕ) → l < 16 → get_or result l 0 ≡ first_match_idx (take dict_size dict.now) (get_or keys l 0)
+    }
+{
+    let mut idx = u16x16::splat(dict_size as u16);
+    let mut rem = dict_size;
+    while rem > 0 {
+        rem -= 1;
+        let eq = keys.simd_eq(u16x16::splat(dict[rem]));
+        idx = eq.select(u16x16::splat(rem as u16), idx);
+    }
+    idx
+}
+
+/// Vectorized 16-lane AVX2 dictionary encoding of `left_parts[0..n_values]` in place,
+/// with branchless fast path when a 16-key block has zero exceptions (`exc_mask == 0`)
+/// and 8-lane SIMD (`u16x8`) tail handling for the remaining `< 16` values.
+#[inline(never)]
+pub fn encode_left_parts_opt(
+    left_parts: &mut [u16],
+    n_values: usize,
+    dict: &[u16; 8],
+    dict_size: usize,
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (dict_size ≤ 8)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0 ≡ first_match_idx (take dict_size dict.now) (get_or left_parts.old i 0)
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (take n_values left_parts.old)
+    }
+    ensures exc_keys {
+        take result exceptions.new ≡ exc_keys (take dict_size dict.now) (take n_values left_parts.old)
+    }
+    ensures exc_pos {
+        take result exception_positions.new ≡ exc_pos (take dict_size dict.now) (take n_values left_parts.old) 0
+    }
+{
+    let ds_vec = u16x16::splat(dict_size as u16);
+    let mut exc_count: usize = 0;
+    let mut i: usize = 0;
+
+    'blk: while i + 16 <= n_values {
+        let keys = load_u16x16(left_parts, i);
+        let indices = lookup_block16_simd(keys, dict, dict_size);
+        store_u16x16(left_parts, i, indices);
+
+        let exc_mask = indices.simd_eq(ds_vec).to_bitmask();
+        if exc_mask != 0 {
+            let keys_arr = keys.to_array();
+            let mut l: usize = 0;
+            'exc: while l < 16 {
+                if ((exc_mask >> (l as u32)) & 1u64) != 0 {
+                    exceptions[exc_count] = keys_arr[l];
+                    exception_positions[exc_count] = (i + l) as u16;
+                    exc_count += 1;
+                }
+                l += 1;
+            }
+        }
+        i += 16;
+    }
+
+    'tail: while i < n_values {
+        let key = left_parts[i];
+        let idx = lookup_dict8_simd(dict, dict_size, key);
+        left_parts[i] = idx;
+        if (idx as usize) >= dict_size {
+            exceptions[exc_count] = key;
+            exception_positions[exc_count] = i as u16;
+            exc_count += 1;
+        }
+        i += 1;
+    }
+
+    exc_count
+}
+
+/// Vectorized split (`u64x4` AVX2) + 16-lane dictionary encode for 64-bit (`double`) ALPRD vectors.
+#[inline(never)]
+pub fn split_encode_u64_opt(
+    input: &[u64],
+    n_values: usize,
+    right_bit_width: u8,
+    dict: &[u16; 8],
+    dict_size: usize,
+    right_parts: &mut [u64],
+    left_parts: &mut [u16],
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (48 ≤ right_bit_width)
+        × (right_bit_width < 64)
+        × (dict_size ≤ 8)
+        × (n_values ≤ length input.now)
+        × (n_values ≤ length right_parts.old)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_right { length right_parts.new ≡ length right_parts.old }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures rights {
+        (i : ℕ) → i < n_values
+        → get_or right_parts.new i 0 ≡ split_right right_bit_width (get_or input.now i 0)
+    }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0
+          ≡ first_match_idx (take dict_size dict.now) (split_left right_bit_width (get_or input.now i 0))
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_keys {
+        take result exceptions.new
+        ≡ exc_keys (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_pos {
+        take result exception_positions.new
+        ≡ exc_pos (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now)) 0
+    }
+{
+    let rbw = right_bit_width as u32;
+    let right_mask: u64 = (1u64 << rbw) - 1u64;
+    let vmask = u64x4::splat(right_mask);
+    let vshift = u64x4::splat(right_bit_width as u64);
+
+    let mut i: usize = 0;
+    'svec: while i + 4 <= n_values {
+        let v = load_u64x4(input, i);
+        store_u64x4(right_parts, i, v & vmask);
+        let l = (v >> vshift).to_array();
+        left_parts[i] = l[0] as u16;
+        left_parts[i + 1] = l[1] as u16;
+        left_parts[i + 2] = l[2] as u16;
+        left_parts[i + 3] = l[3] as u16;
+        i += 4;
+    }
+    'stail: while i < n_values {
+        let tmp = input[i];
+        right_parts[i] = tmp & right_mask;
+        left_parts[i] = (tmp >> rbw) as u16;
+        i += 1;
+    }
+
+    encode_left_parts_opt(left_parts, n_values, dict, dict_size, exceptions, exception_positions)
+}
+
+/// Vectorized split (`u32x8` AVX2) + 16-lane dictionary encode for 32-bit (`float`) ALPRD vectors.
+#[inline(never)]
+pub fn split_encode_u32_opt(
+    input: &[u32],
+    n_values: usize,
+    right_bit_width: u8,
+    dict: &[u16; 8],
+    dict_size: usize,
+    right_parts: &mut [u64],
+    left_parts: &mut [u16],
+    exceptions: &mut [u16],
+    exception_positions: &mut [u16],
+) -> usize
+    requires {
+        (16 ≤ right_bit_width)
+        × (right_bit_width < 32)
+        × (dict_size ≤ 8)
+        × (n_values ≤ length input.now)
+        × (n_values ≤ length right_parts.old)
+        × (n_values ≤ length left_parts.old)
+        × (n_values ≤ length exceptions.old)
+        × (n_values ≤ length exception_positions.old)
+        × (n_values ≤ 65535)
+    }
+    ensures len_right { length right_parts.new ≡ length right_parts.old }
+    ensures len_left { length left_parts.new ≡ length left_parts.old }
+    ensures len_exc { length exceptions.new ≡ length exceptions.old }
+    ensures len_pos { length exception_positions.new ≡ length exception_positions.old }
+    ensures rights {
+        (i : ℕ) → i < n_values
+        → get_or right_parts.new i 0 ≡ split_right right_bit_width (get_or input.now i 0)
+    }
+    ensures mapped {
+        (i : ℕ) → i < n_values
+        → get_or left_parts.new i 0
+          ≡ first_match_idx (take dict_size dict.now) (split_left right_bit_width (get_or input.now i 0))
+    }
+    ensures exc_cnt {
+        result ≡ exc_count (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_keys {
+        take result exceptions.new
+        ≡ exc_keys (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now))
+    }
+    ensures exc_pos {
+        take result exception_positions.new
+        ≡ exc_pos (take dict_size dict.now) (split_lefts right_bit_width (take n_values input.now)) 0
+    }
+{
+    let rbw = right_bit_width as u32;
+    let right_mask32: u32 = (1u32 << rbw) - 1u32;
+    let right_mask64: u64 = right_mask32 as u64;
+    let vmask = u32x8::splat(right_mask32);
+    let vshift = u32x8::splat(rbw);
+
+    let mut i: usize = 0;
+    'svec: while i + 8 <= n_values {
+        let v = load_u32x8(input, i);
+        let r = (v & vmask).to_array();
+        let l = (v >> vshift).to_array();
+        let mut j: usize = 0;
+        'sstore: while j < 8 {
+            right_parts[i + j] = r[j] as u64;
+            left_parts[i + j] = l[j] as u16;
+            j += 1;
+        }
+        i += 8;
+    }
+    'stail: while i < n_values {
+        let tmp = input[i];
+        right_parts[i] = (tmp as u64) & right_mask64;
+        left_parts[i] = (tmp >> rbw) as u16;
+        i += 1;
+    }
+
+    encode_left_parts_opt(left_parts, n_values, dict, dict_size, exceptions, exception_positions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckdb_alprd_base::{encode_left_parts_base, lookup_dict8_base};
+
+    #[test]
+    fn test_opt_matches_base()
+        panics_only_if { ⊤ }
+    {
+        let dict: [u16; 8] = [0x3ff0, 0x4000, 0x4008, 0, 0, 0, 0, 0];
+        for key in [0u16, 1, 0x3ff0, 0x4000, 0x4008, 0xffff] {
+            assert!(lookup_dict8_simd(&dict, 3, key) == lookup_dict8_base(&dict, 3, key));
+        }
+
+        let mut left_b = [0u16; 35];
+        let mut left_o = [0u16; 35];
+        for idx in 0..35 {
+            let v = if idx % 5 == 0 {
+                0u16
+            } else if idx % 7 == 0 {
+                0xffffu16
+            } else {
+                dict[idx % 3]
+            };
+            left_b[idx] = v;
+            left_o[idx] = v;
+        }
+        let mut exc_b = [0u16; 35];
+        let mut pos_b = [0u16; 35];
+        let mut exc_o = [0u16; 35];
+        let mut pos_o = [0u16; 35];
+        let cb = encode_left_parts_base(&mut left_b, 35, &dict, 3, &mut exc_b, &mut pos_b);
+        let co = encode_left_parts_opt(&mut left_o, 35, &dict, 3, &mut exc_o, &mut pos_o);
+        assert!(cb == co);
+        assert!(cb <= 35);
+        assert!(left_b == left_o);
+        for e in 0..cb {
+            assert!(exc_b[e] == exc_o[e] && pos_b[e] == pos_o[e]);
+        }
+    }
+}

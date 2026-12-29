@@ -1,0 +1,787 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Numbers.Simd use
+    any-bitmask, earlier_are_unset, first_is_set, get_or-low_bits, get_or-select_lanes,
+    get_or-zip_with, lanes, none_set, test_bit-bitmask
+from Rattle.core.specs.Numbers.Simd use any, bitmask, bools, leading_unset, u32, u64
+from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use each_item_nat_lt
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use u_bin_lane, u_splat_lane
+from Rattle.dsp_core.specs.Lemmas.SortSearch use first_match_idx_is_first, is_first_match_eq_spec
+from Rattle.duckdb_alprd_base.specs use
+    IsFirstMatch, exc_count, exc_keys, exc_pos, first_match_from, first_match_idx, split_left,
+    split_lefts, split_right
+from Rattle.duckdb_alprd_base.specs.Lemmas use
+    exc_count-append, exc_keys-append, exc_pos-append, list-ext-get_or, pow2-lt-32, pow2-lt-64,
+    shr-fits-u16-32, shr-fits-u16-64, take-eq-split_lefts, take-set-above, take-set-eq, take-suc
+from Rattle.duckdb_alprd_opt.crate.needs use
+    encode_left_parts_opt-blk-preserved-goal, encode_left_parts_opt-exc-preserved-goal,
+    encode_left_parts_opt-tail-preserved-goal, load_u16x16-returns-goal,
+    lookup_block16_simd-loop-rem-preserved-goal, lookup_dict8_simd-returns-goal,
+    split_encode_u32_opt-cast-left_parts-2-goal, split_encode_u32_opt-cast-left_parts-goal,
+    split_encode_u32_opt-returns-clause-exc_cnt-goal,
+    split_encode_u32_opt-returns-clause-exc_keys-goal,
+    split_encode_u32_opt-returns-clause-exc_pos-goal, split_encode_u32_opt-sstore-preserved-goal,
+    split_encode_u32_opt-stail-preserved-goal, split_encode_u64_opt-cast-left_parts-2-goal,
+    split_encode_u64_opt-cast-left_parts-3-goal, split_encode_u64_opt-cast-left_parts-4-goal,
+    split_encode_u64_opt-cast-left_parts-5-goal, split_encode_u64_opt-cast-left_parts-goal,
+    split_encode_u64_opt-returns-clause-exc_cnt-goal,
+    split_encode_u64_opt-returns-clause-exc_keys-goal,
+    split_encode_u64_opt-returns-clause-exc_pos-goal, split_encode_u64_opt-stail-preserved-goal,
+    split_encode_u64_opt-svec-preserved-goal, store_u16x16-returns-clause-after-goal,
+    store_u16x16-returns-clause-before-goal, store_u16x16-returns-clause-inside-goal
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, take, true, ℕ, ◌%◌,
+    ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌&&◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_laws, test_bit, test_bit-suc, test_bit-zero, zero-test_bit
+from native.List use
+    elements, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-drop,
+    get_or-replicate, get_or-take, length-append, length-drop, length-take_of_le, lengths,
+    replicate, set
+from native.Nat use pow-suc
+from std.List use append-nil, append_assoc, zip_with
+from std.Path use ap, refl, sym, ◌∙◌
+
+pow2-pos : (n : ℕ) → 0 < 2 ^ n
+pow2-pos zero = omega
+pow2-pos (suc n) = omega only (pow2-pos n, pow-suc 2 n)
+
+test_bit-pow2-sub1 : (d j : ℕ) → test_bit (2 ^ d - 1) j ≡ ltb j d
+test_bit-pow2-sub1 zero j = grind only (zero-test_bit j)
+test_bit-pow2-sub1 (suc d) zero =
+    test_bit-zero (2 ^ suc d - 1) ∙ grind only (pow-suc 2 d, pow2-pos d)
+test_bit-pow2-sub1 (suc d) (suc j) =
+    let hdiv : (2 ^ suc d - 1) / 2 ≡ 2 ^ d - 1 = grind only (pow-suc 2 d, pow2-pos d) in
+    let hlt : ltb j d ≡ ltb (suc j) (suc d) = grind in
+    test_bit-suc (2 ^ suc d - 1) j
+    ∙ ap (λ n. test_bit n j) hdiv
+    ∙ test_bit-pow2-sub1 d j
+    ∙ hlt
+
+test_bit-as-and1 : (w l : ℕ) → test_bit w l ≡ eqb (bit_and (w / 2 ^ l) 1) 1
+test_bit-as-and1 w zero =
+    let hd : w / 1 ≡ w = omega in
+    let hba : bit_and w 1 ≡ w % 2 = grind (bit_laws) in
+    test_bit-zero w ∙ grind only (hd, hba)
+test_bit-as-and1 w (suc l) =
+    let hdiv : (w / 2) / 2 ^ l ≡ w / 2 ^ suc l = grind only (pow-suc 2 l, pow2-pos l) in
+    test_bit-suc w l ∙ test_bit-as-and1 (w / 2) l ∙ ap (λ n. eqb (bit_and n 1) 1) hdiv
+
+drop-take-cons : (k n : ℕ) (xs : List ℕ) → k < n → n ≤ length xs → drop k (take n xs) ≡ get_or xs k 0 ∷ drop (suc k) (take n xs)
+drop-take-cons zero zero _ h _ = absurd (omega only h)
+drop-take-cons zero (suc _) [] _ hl = absurd (omega only hl)
+drop-take-cons zero (suc _) (_ ∷ _) _ _ = refl
+drop-take-cons (suc _) zero _ h _ = absurd (omega only h)
+drop-take-cons (suc _) (suc _) [] _ hl = absurd (omega only hl)
+drop-take-cons (suc k) (suc n) (_ ∷ xs) h hl = drop-take-cons k n xs (omega only h) (omega only hl)
+
+exc-none-range :
+    (active xs : List ℕ) (i m : ℕ)
+    → i + m ≤ length xs
+    → ((l : ℕ) → l < m → first_match_idx active (get_or xs (i + l) 0) ≢ length active)
+    → (exc_count active (take (i + m) xs) ≡ exc_count active (take i xs))
+      × (exc_keys active (take (i + m) xs) ≡ exc_keys active (take i xs))
+      × (exc_pos active (take (i + m) xs) 0 ≡ exc_pos active (take i xs) 0)
+exc-none-range active xs i zero _ _ =
+    let hz : i + 0 ≡ i = omega in
+    (ap (λ n. exc_count active (take n xs)) hz,
+     ap (λ n. exc_keys active (take n xs)) hz,
+     ap (λ n. exc_pos active (take n xs) 0) hz)
+exc-none-range active xs i (suc m) hle hne =
+    let ih = exc-none-range active xs i m (omega only hle) (λ l hl. hne l (omega only hl)) in
+    let hstep : take (i + suc m) xs ≡ take (i + m) xs ++ [ get_or xs (i + m) 0 ] =
+        let hidx : i + suc m ≡ suc (i + m) = omega in
+        ap (λ n. take n xs) hidx ∙ take-suc (i + m) xs 0 (omega only hle) in
+    let hne_m = hne m omega in
+    let h1 = exc_count-append active (take (i + m) xs) [ get_or xs (i + m) 0 ] in
+    let h2 = exc_keys-append active (take (i + m) xs) [ get_or xs (i + m) 0 ] in
+    let h3 = exc_pos-append active (take (i + m) xs) [ get_or xs (i + m) 0 ] 0 in
+    (grind only (hstep, h1, hne_m, ih.0),
+     grind only (hstep, h2, hne_m, ih.1, append-nil),
+     grind only (hstep, h3, hne_m, ih.2, append-nil))
+
+pub ruleset default_tactic =
+    (auto, with_elements, with_lists, with_powers, lanes, append-nil, append_assoc,
+     exc_count-append, exc_keys-append, exc_pos-append, take-suc, take-set-eq, take-set-above,
+     first_match_idx_is_first, is_first_match_eq_spec)
+
+pub load_u16x16-returns {𝓁} : load_u16x16-returns-goal {𝓁}
+load_u16x16-returns known l hl =
+    ap (λ ys. get_or ys l 0) (known.from_array.ensures.value ∙ known.copy_chunk_at.ensures.value)
+    ∙ get_or-take 16 (drop known.args.off known.args.s.now) l 0 hl
+    ∙ get_or-drop known.args.off known.args.s.now l 0
+
+pub store_u16x16-returns-clause-inside {𝓁} : store_u16x16-returns-clause-inside-goal {𝓁}
+store_u16x16-returns-clause-inside known l hl =
+    let hlen : length known.chunk_at_mut.result.new ≡ 16 =
+        ap length (known.end-value ∙ known.to_array-chunk_at_mut.ensures.value) ∙ known.ranges.v-length in
+    let hsnew : known.args.s.new ≡ take known.args.off known.args.s.old ++ known.args.v ++ drop (known.args.off + 16) known.args.s.old =
+        grind_qf (known.chunk_at_mut.ensures.after hlen) in
+    let htk : length (take known.args.off known.args.s.old) ≡ known.args.off =
+        length-take_of_le known.args.off known.args.s.old (omega only known.requires) in
+    let hfront : length (take known.args.off known.args.s.old ++ known.args.v) ≡ known.args.off + 16 =
+        length-append (take known.args.off known.args.s.old) known.args.v ∙ omega only (htk, known.ranges.v-length) in
+    ap (λ ys. get_or ys (known.args.off + l) 0) hsnew
+    ∙ get_or-append (take known.args.off known.args.s.old ++ known.args.v) (drop (known.args.off + 16) known.args.s.old) 0 (known.args.off + l) (omega only (hfront, hl))
+    ∙ get_or-append_right (take known.args.off known.args.s.old) known.args.v 0 (known.args.off + l) (omega only htk)
+    ∙ ap (λ idx. get_or known.args.v idx 0) (omega only htk)
+
+pub store_u16x16-returns-clause-before {𝓁} : store_u16x16-returns-clause-before-goal {𝓁}
+store_u16x16-returns-clause-before known k hlt =
+    let hlen : length known.chunk_at_mut.result.new ≡ 16 =
+        ap length (known.end-value ∙ known.to_array-chunk_at_mut.ensures.value) ∙ known.ranges.v-length in
+    let hsnew : known.args.s.new ≡ take known.args.off known.args.s.old ++ known.args.v ++ drop (known.args.off + 16) known.args.s.old =
+        grind_qf (known.chunk_at_mut.ensures.after hlen) in
+    let htk : length (take known.args.off known.args.s.old) ≡ known.args.off =
+        length-take_of_le known.args.off known.args.s.old (omega only known.requires) in
+    let hfront : length (take known.args.off known.args.s.old ++ known.args.v) ≡ known.args.off + 16 =
+        length-append (take known.args.off known.args.s.old) known.args.v ∙ omega only (htk, known.ranges.v-length) in
+    ap (λ ys. get_or ys k 0) hsnew
+    ∙ get_or-append (take known.args.off known.args.s.old ++ known.args.v) (drop (known.args.off + 16) known.args.s.old) 0 k (omega only (hfront, hlt))
+    ∙ get_or-append (take known.args.off known.args.s.old) known.args.v 0 k (omega only (htk, hlt))
+    ∙ get_or-take known.args.off known.args.s.old k 0 hlt
+
+pub store_u16x16-returns-clause-after {𝓁} : store_u16x16-returns-clause-after-goal {𝓁}
+store_u16x16-returns-clause-after known k hge =
+    let hlen : length known.chunk_at_mut.result.new ≡ 16 =
+        ap length (known.end-value ∙ known.to_array-chunk_at_mut.ensures.value) ∙ known.ranges.v-length in
+    let hsnew : known.args.s.new ≡ take known.args.off known.args.s.old ++ known.args.v ++ drop (known.args.off + 16) known.args.s.old =
+        grind_qf (known.chunk_at_mut.ensures.after hlen) in
+    let htk : length (take known.args.off known.args.s.old) ≡ known.args.off =
+        length-take_of_le known.args.off known.args.s.old (omega only known.requires) in
+    let hfront : length (take known.args.off known.args.s.old ++ known.args.v) ≡ known.args.off + 16 =
+        length-append (take known.args.off known.args.s.old) known.args.v ∙ omega only (htk, known.ranges.v-length) in
+    ap (λ ys. get_or ys k 0) hsnew
+    ∙ get_or-append_right (take known.args.off known.args.s.old ++ known.args.v) (drop (known.args.off + 16) known.args.s.old) 0 k (omega only (hfront, hge))
+    ∙ get_or-drop (known.args.off + 16) known.args.s.old (k - length (take known.args.off known.args.s.old ++ known.args.v)) 0
+    ∙ ap (λ idx. get_or known.args.s.old idx 0) (omega only (hfront, hge))
+
+pub lookup_dict8_simd-returns {𝓁} : lookup_dict8_simd-returns-goal {𝓁}
+unfolding test_bit
+lookup_dict8_simd-returns known =
+    let xs = take known.args.dict_size known.args.dict.now in
+    let hlen_xs : length xs ≡ known.args.dict_size =
+        grind only (known.requires, known.ranges.dict-length, lengths) in
+    let hlt64 = pow2-lt-64 known.args.dict_size (omega only known.requires) in
+    let hvb : known.valid_bits.result ≡ 2 ^ known.args.dict_size - 1 =
+        grind only (known.valid_bits.is, hlt64) in
+    let mb = bools known.bitand-eq_mask.result in
+    let hlane : (j : ℕ) → j < 8 → get_or mb j false ≡ (eqb (get_or known.args.dict.now j 0) known.args.key && ltb j known.args.dict_size) =
+        λ j hj.
+            let hlen_eq : length (bools known.simd_eq.result) ≡ 8 =
+                grind only (known.simd_eq.ensures.value, known.from_array-dict_vec.range-length, known.splat.ensures.value, lengths) in
+            let hlen_vm : length (bools known.from_bitmask-valid_mask.result) ≡ 8 =
+                grind only (known.from_bitmask-valid_mask.ensures.value, lanes) in
+            let hvm : get_or (bools known.from_bitmask-valid_mask.result) j false ≡ ltb j known.args.dict_size =
+                ap (λ ys. get_or ys j false) known.from_bitmask-valid_mask.ensures.value
+                ∙ get_or-low_bits 8 known.valid_bits.result j false hj
+                ∙ ap (λ w. test_bit w j) hvb
+                ∙ test_bit-pow2-sub1 known.args.dict_size j in
+            let heq : get_or (bools known.simd_eq.result) j false ≡ eqb (get_or known.args.dict.now j 0) known.args.key =
+                let h1 = get_or-zip_with eqb known.from_array-dict_vec.result known.splat.result j 0 0 false
+                    (omega only (hj, known.from_array-dict_vec.range-length))
+                    (grind only (hj, known.splat.ensures.value, lengths)) in
+                grind only (known.simd_eq.ensures.value, known.from_array-dict_vec.ensures.value, known.splat.ensures.value, hj, h1, lanes) in
+            let hand = get_or-zip_with ◌&&◌ (bools known.simd_eq.result) (bools known.from_bitmask-valid_mask.result) j false false false
+                (omega only (hj, hlen_eq)) (omega only (hj, hlen_vm)) in
+            grind only (known.bitand-eq_mask.ensures.value, hand, heq, hvm) in
+    elim known.match-first_set.branch [
+      inl way ↦
+        let h_any : any mb ≡ true = grind only (known.first_set.ensures.first, way.in-Some.is) in
+        let h_idx : way.in-Some.field-0 ≡ leading_unset mb = grind only (known.first_set.ensures.first, way.in-Some.is, h_any) in
+        let h_lt8 : way.in-Some.field-0 < 8 = known.first_set.ensures.fits way.in-Some.field-0 way.in-Some.is in
+        let h_set : get_or mb way.in-Some.field-0 false ≡ true =
+            ap (λ i. get_or mb i false) h_idx ∙ first_is_set mb h_any in
+        let h_both = sym h_set ∙ hlane way.in-Some.field-0 h_lt8 in
+        let h_lt_ds : way.in-Some.field-0 < known.args.dict_size = grind only h_both in
+        let h_eq_key : get_or known.args.dict.now way.in-Some.field-0 0 ≡ known.args.key = grind only h_both in
+        let hle : known.match-first_set.value ≤ length xs = omega only (way.value-is, h_lt_ds, hlen_xs) in
+        let hhit : known.match-first_set.value < length xs → get_or xs known.match-first_set.value 0 ≡ known.args.key =
+            λ _. grind only (way.value-is, h_lt_ds, h_eq_key, elements) in
+        let hprev : (p : ℕ) → p < known.match-first_set.value → get_or xs p 0 ≢ known.args.key =
+            λ p hp.
+                let hplt8 : p < 8 = omega only (hp, way.value-is, h_lt8) in
+                let hpltds : p < known.args.dict_size = omega only (hp, way.value-is, h_lt_ds) in
+                let hunset : get_or mb p false ≡ false =
+                    earlier_are_unset mb p (omega only (hp, way.value-is, h_idx)) in
+                let hp_both = sym hunset ∙ hlane p hplt8 in
+                let hne : get_or known.args.dict.now p 0 ≢ known.args.key = grind only (hp_both, hpltds) in
+                grind only (hpltds, hne, elements) in
+        is_first_match_eq_spec xs known.args.key known.match-first_set.value (hle, hhit, hprev)
+    | inr way ↦
+        let h_none : any mb ≡ false = grind only (known.first_set.ensures.first, way.in-None.is) in
+        let hle : known.match-first_set.value ≤ length xs = omega only (way.value-is, hlen_xs) in
+        let hhit : known.match-first_set.value < length xs → get_or xs known.match-first_set.value 0 ≡ known.args.key =
+            λ hlt. absurd (omega only (hlt, way.value-is, hlen_xs)) in
+        let hprev : (p : ℕ) → p < known.match-first_set.value → get_or xs p 0 ≢ known.args.key =
+            λ p hp.
+                let hpltds : p < known.args.dict_size = omega only (hp, way.value-is) in
+                let hplt8 : p < 8 = omega only (hpltds, known.requires) in
+                let hunset : get_or mb p false ≡ false = none_set mb p h_none in
+                let hp_both = sym hunset ∙ hlane p hplt8 in
+                let hne : get_or known.args.dict.now p 0 ≢ known.args.key = grind only (hp_both, hpltds) in
+                grind only (hpltds, hne, elements) in
+        is_first_match_eq_spec xs known.args.key known.match-first_set.value (hle, hhit, hprev)
+    ]
+
+pub lookup_block16_simd-loop-rem-preserved {𝓁} : lookup_block16_simd-loop-rem-preserved-goal {𝓁}
+lookup_block16_simd-loop-rem-preserved known =
+    let inv = known.loop-rem.invariant in
+    let rem' = known.rem.result in
+    let hrem_lt : rem' < known.args.dict_size = omega only (inv.0, known.loop-rem-test.is, known.rem.is) in
+    let hsuc : suc rem' ≡ known.loop-rem.rem = omega only (known.loop-rem-test.is, known.rem.is) in
+    let hdict_val : known.element-dict.value ≡ get_or known.args.dict.now rem' 0 =
+        grind only (known.element-dict.is, get_elem?-eq-get_or, elements) in
+    let hdrop : drop rem' (take known.args.dict_size known.args.dict.now) ≡ get_or known.args.dict.now rem' 0 ∷ drop known.loop-rem.rem (take known.args.dict_size known.args.dict.now) =
+        drop-take-cons rem' known.args.dict_size known.args.dict.now hrem_lt (omega only (known.requires, known.ranges.dict-length))
+        ∙ ap (λ n. get_or known.args.dict.now rem' 0 ∷ drop n (take known.args.dict_size known.args.dict.now)) hsuc in
+    let hlanes : (l : ℕ) → l < 16 → get_or known.select-idx.result l 0 ≡ first_match_from (drop rem' (take known.args.dict_size known.args.dict.now)) (get_or known.args.keys l 0) rem' =
+        λ l hl.
+            let hlen_eq : length (bools known.simd_eq-eq.result) ≡ 16 =
+                grind only (known.simd_eq-eq.ensures.value, known.ranges.keys-length, known.splat.ensures.value, lengths) in
+            let heq : get_or (bools known.simd_eq-eq.result) l false ≡ eqb (get_or known.args.keys l 0) known.element-dict.value =
+                let h1 = get_or-zip_with eqb known.args.keys known.splat.result l 0 0 false
+                    (omega only (hl, known.ranges.keys-length))
+                    (grind only (hl, known.splat.ensures.value, lengths)) in
+                grind only (known.simd_eq-eq.ensures.value, known.splat.ensures.value, hl, h1, lanes) in
+            let hsel : get_or known.select-idx.result l 0 ≡ cond (get_or (bools known.simd_eq-eq.result) l false) rem' (get_or known.loop-rem.idx l 0) =
+                let h1 = get_or-select_lanes (bools known.simd_eq-eq.result) known.splat-2.result known.loop-rem.idx l 0
+                    (omega only (hl, hlen_eq))
+                    (grind only (hl, known.splat-2.ensures.value, lengths))
+                    (omega only (hl, known.ranges-loop-rem.idx-length)) in
+                grind only (known.select-idx.ensures.value, known.splat-2.ensures.value, hl, h1, lanes) in
+            let hprev = inv.1 l hl in
+            let hfm : first_match_from (drop rem' (take known.args.dict_size known.args.dict.now)) (get_or known.args.keys l 0) rem'
+                ≡ cond (eqb (get_or known.args.dict.now rem' 0) (get_or known.args.keys l 0)) rem' (first_match_from (drop known.loop-rem.rem (take known.args.dict_size known.args.dict.now)) (get_or known.args.keys l 0) known.loop-rem.rem) =
+                ap (λ ds. first_match_from ds (get_or known.args.keys l 0) rem') hdrop
+                ∙ ap (λ n. cond (eqb (get_or known.args.dict.now rem' 0) (get_or known.args.keys l 0)) rem' (first_match_from (drop known.loop-rem.rem (take known.args.dict_size known.args.dict.now)) (get_or known.args.keys l 0) n)) hsuc in
+            grind only (hsel, heq, hdict_val, hprev, hfm) in
+    (omega only hrem_lt, hlanes)
+
+pub encode_left_parts_opt-exc-preserved {𝓁} : encode_left_parts_opt-exc-preserved-goal {𝓁}
+encode_left_parts_opt-exc-preserved known =
+    let binv = known.blk.invariant in
+    let einv = known.exc.invariant in
+    let active = take known.args.dict_size known.args.dict.now in
+    let hlen_active : length active ≡ known.args.dict_size =
+        grind only (known.requires, known.ranges.dict-length, lengths) in
+    let pos = known.blk.i + known.exc.l in
+    let hpos_lt_n : pos < known.args.n_values = omega only (known.blk-test.is, known.exc-test.is) in
+    let hkey_old : get_or known.load_u16x16-keys.result known.exc.l 0 ≡ get_or known.args.left_parts.old pos 0 =
+        let h1 = known.load_u16x16-keys.ensures.value known.exc.l known.exc-test.is in
+        let h2 = binv.6 pos omega hpos_lt_n in
+        grind only (h1, h2) in
+    let hidx_eq : get_or known.lookup_block16_simd-indices.result known.exc.l 0 ≡ first_match_idx active (get_or known.args.left_parts.old pos 0) =
+        let h1 = known.lookup_block16_simd-indices.ensures.lanes known.exc.l known.exc-test.is in
+        grind only (h1, hkey_old) in
+    let hbit : eqb (bit_and (known.to_bitmask-exc_mask.result / 2 ^ known.exc.l) 1) 1 ≡ eqb (first_match_idx active (get_or known.args.left_parts.old pos 0)) (length active) =
+        let h1 = sym (test_bit-as-and1 known.to_bitmask-exc_mask.result known.exc.l) in
+        let h2 : test_bit known.to_bitmask-exc_mask.result known.exc.l ≡ get_or (bools known.simd_eq.result) known.exc.l false =
+            ap (λ w. test_bit w known.exc.l) known.to_bitmask-exc_mask.ensures.bits
+            ∙ test_bit-bitmask (bools known.simd_eq.result) known.exc.l in
+        let h3 : get_or (bools known.simd_eq.result) known.exc.l false ≡ eqb (get_or known.lookup_block16_simd-indices.result known.exc.l 0) known.args.dict_size =
+            let hz = get_or-zip_with eqb known.lookup_block16_simd-indices.result known.splat-ds_vec.result known.exc.l 0 0 false
+                (omega only (known.exc-test.is, known.lookup_block16_simd-indices.range-length))
+                (grind only (known.exc-test.is, known.splat-ds_vec.ensures.value, lengths)) in
+            grind only (known.simd_eq.ensures.value, known.splat-ds_vec.ensures.value, known.exc-test.is, hz, lanes) in
+        grind only (h1, h2, h3, hidx_eq, hlen_active) in
+    let htake_step : take (known.blk.i + known.l.result) known.args.left_parts.old ≡ take pos known.args.left_parts.old ++ [ get_or known.args.left_parts.old pos 0 ] =
+        let hnext : known.blk.i + known.l.result ≡ suc pos = omega only known.l.is in
+        let hlt : pos < length known.args.left_parts.old = omega only (hpos_lt_n, known.requires) in
+        ap (λ n. take n known.args.left_parts.old) hnext ∙ take-suc pos known.args.left_parts.old 0 hlt in
+    let hlen_take_pos : length (take pos known.args.left_parts.old) ≡ pos =
+        grind only (hpos_lt_n, known.requires, lengths) in
+    elim known.if-exc_mask-ne0-then-exc_mask-ne0.branch [
+      inl way ↦
+        let h_and_le : bit_and (known.to_bitmask-exc_mask.result / 2 ^ known.exc.l) 1 ≤ 1 = grind only (bit_laws) in
+        let h_is1 : bit_and (known.to_bitmask-exc_mask.result / 2 ^ known.exc.l) 1 ≡ 1 =
+            omega only (h_and_le, way.if-exc_mask-ne0-then-exc_mask-ne0.is) in
+        let heq_ds : first_match_idx active (get_or known.args.left_parts.old pos 0) ≡ length active =
+            grind only (hbit, h_is1) in
+        let hka : way.element-keys_arr.value ≡ get_or known.args.left_parts.old pos 0 =
+            grind only (way.element-keys_arr.is, known.to_array-keys_arr.ensures.value, hkey_old, get_elem?-eq-get_or, elements) in
+        let hcnt : known.if-exc_mask-ne0-then-exc_mask-ne0.exc_count ≡ exc_count active (take (known.blk.i + known.l.result) known.args.left_parts.old) =
+            let h1 = exc_count-append active (take pos known.args.left_parts.old) [ get_or known.args.left_parts.old pos 0 ] in
+            grind only (way.exc_count-is, way.exc_count.is, einv.4, htake_step, h1, heq_ds) in
+        let hkeys : take known.if-exc_mask-ne0-then-exc_mask-ne0.exc_count known.if-exc_mask-ne0-then-exc_mask-ne0.exceptions ≡ exc_keys active (take (known.blk.i + known.l.result) known.args.left_parts.old) =
+            let hlt_e : known.exc.exc_count < length known.exc.exceptions =
+                omega only (einv.1, hpos_lt_n, known.requires, einv.2) in
+            let hsuc : known.if-exc_mask-ne0-then-exc_mask-ne0.exc_count ≡ suc known.exc.exc_count =
+                omega only (way.exc_count-is, way.exc_count.is) in
+            let hts = ap (λ n. take n known.if-exc_mask-ne0-then-exc_mask-ne0.exceptions) hsuc
+                ∙ ap (take (suc known.exc.exc_count)) way.exceptions-is
+                ∙ take-set-eq known.exc.exc_count known.exc.exceptions way.element-keys_arr.value 0 hlt_e in
+            let h2 = exc_keys-append active (take pos known.args.left_parts.old) [ get_or known.args.left_parts.old pos 0 ] in
+            grind only (hts, einv.5, hka, htake_step, h2, heq_ds, append-nil) in
+        let hpos : take known.if-exc_mask-ne0-then-exc_mask-ne0.exc_count known.if-exc_mask-ne0-then-exc_mask-ne0.exception_positions ≡ exc_pos active (take (known.blk.i + known.l.result) known.args.left_parts.old) 0 =
+            let hlt_p : known.exc.exc_count < length known.exc.exception_positions =
+                omega only (einv.1, hpos_lt_n, known.requires, einv.3) in
+            let hsuc : known.if-exc_mask-ne0-then-exc_mask-ne0.exc_count ≡ suc known.exc.exc_count =
+                omega only (way.exc_count-is, way.exc_count.is) in
+            let hts = ap (λ n. take n known.if-exc_mask-ne0-then-exc_mask-ne0.exception_positions) hsuc
+                ∙ ap (take (suc known.exc.exc_count)) way.exception_positions-is
+                ∙ take-set-eq known.exc.exc_count known.exc.exception_positions pos 0 hlt_p in
+            let h3 = exc_pos-append active (take pos known.args.left_parts.old) [ get_or known.args.left_parts.old pos 0 ] 0 in
+            grind only (hts, einv.6, htake_step, h3, hlen_take_pos, heq_ds, append-nil) in
+        (omega only (known.exc-test.is, known.l.is),
+         omega only (einv.1, way.exc_count-is, way.exc_count.is, known.l.is),
+         grind only (einv.2, way.exceptions-is, lengths),
+         grind only (einv.3, way.exception_positions-is, lengths),
+         hcnt, hkeys, hpos)
+    | inr way ↦
+        let hne_ds : first_match_idx active (get_or known.args.left_parts.old pos 0) ≢ length active =
+            grind only (hbit, way.if-exc_mask-ne0-then-exc_mask-ne0.is) in
+        let hcnt : known.if-exc_mask-ne0-then-exc_mask-ne0.exc_count ≡ exc_count active (take (known.blk.i + known.l.result) known.args.left_parts.old) =
+            let h1 = exc_count-append active (take pos known.args.left_parts.old) [ get_or known.args.left_parts.old pos 0 ] in
+            grind only (way.exc_count-is, einv.4, htake_step, h1, hne_ds) in
+        let hkeys : take known.if-exc_mask-ne0-then-exc_mask-ne0.exc_count known.if-exc_mask-ne0-then-exc_mask-ne0.exceptions ≡ exc_keys active (take (known.blk.i + known.l.result) known.args.left_parts.old) =
+            let h2 = exc_keys-append active (take pos known.args.left_parts.old) [ get_or known.args.left_parts.old pos 0 ] in
+            grind only (way.exc_count-is, way.exceptions-is, einv.5, htake_step, h2, hne_ds, append-nil) in
+        let hpos : take known.if-exc_mask-ne0-then-exc_mask-ne0.exc_count known.if-exc_mask-ne0-then-exc_mask-ne0.exception_positions ≡ exc_pos active (take (known.blk.i + known.l.result) known.args.left_parts.old) 0 =
+            let h3 = exc_pos-append active (take pos known.args.left_parts.old) [ get_or known.args.left_parts.old pos 0 ] 0 in
+            grind only (way.exc_count-is, way.exception_positions-is, einv.6, htake_step, h3, hlen_take_pos, hne_ds, append-nil) in
+        (omega only (known.exc-test.is, known.l.is),
+         omega only (einv.1, way.exc_count-is, known.l.is),
+         grind only (einv.2, way.exceptions-is),
+         grind only (einv.3, way.exception_positions-is),
+         hcnt, hkeys, hpos)
+    ]
+
+pub encode_left_parts_opt-blk-preserved {𝓁} : encode_left_parts_opt-blk-preserved-goal {𝓁}
+encode_left_parts_opt-blk-preserved known =
+    let binv = known.blk.invariant in
+    let active = take known.args.dict_size known.args.dict.now in
+    let hlen_active : length active ≡ known.args.dict_size =
+        grind only (known.requires, known.ranges.dict-length, lengths) in
+    let hmapped : (k : ℕ) → k < known.i.result → get_or known.borrow-store_u16x16.new k 0 ≡ first_match_idx active (get_or known.args.left_parts.old k 0) =
+        λ k hk.
+            let cases : (k < known.blk.i) ⊎ (known.blk.i ≤ k) = omega in
+            elim cases [
+              inl lt ↦
+                let h1 = known.store_u16x16.ensures.before k lt in
+                let h2 = binv.5 k lt in
+                grind only (h1, h2)
+            | inr ge ↦
+                let l = k - known.blk.i in
+                let hl : l < 16 = omega only (hk, ge, known.i.is) in
+                let hkl : known.blk.i + l ≡ k = omega only ge in
+                let h1 = known.store_u16x16.ensures.inside l hl in
+                let h2 = known.lookup_block16_simd-indices.ensures.lanes l hl in
+                let h3 = known.load_u16x16-keys.ensures.value l hl in
+                let h4 = binv.6 k ge (omega only (hk, known.i.is, known.blk-test.is)) in
+                grind only (h1, h2, h3, h4, hkl)
+            ] in
+    let hrem : (k : ℕ) → known.i.result ≤ k → k < known.args.n_values → get_or known.borrow-store_u16x16.new k 0 ≡ get_or known.args.left_parts.old k 0 =
+        λ k hge hlt.
+            let h1 = known.store_u16x16.ensures.after k (omega only (hge, known.i.is)) in
+            let h2 = binv.6 k (omega only (hge, known.i.is)) hlt in
+            grind only (h1, h2) in
+    elim known.if-exc_mask-ne0.branch [
+      inl way ↦
+        let einv = way.exc.invariant in
+        let hl16 : way.exc.l ≡ 16 = omega only (einv.0, way.exc-test.is) in
+        let hi_eq : known.blk.i + way.exc.l ≡ known.i.result = omega only (hl16, known.i.is) in
+        (omega only (known.blk-test.is, known.i.is),
+         omega only (einv.1, way.exc_count-is, hi_eq),
+         omega only (known.store_u16x16.ensures.len, binv.2),
+         grind only (einv.2, way.exceptions-is),
+         grind only (einv.3, way.exception_positions-is),
+         hmapped, hrem,
+         grind only (einv.4, way.exc_count-is, hi_eq),
+         grind only (einv.5, way.exc_count-is, way.exceptions-is, hi_eq),
+         grind only (einv.6, way.exc_count-is, way.exception_positions-is, hi_eq))
+    | inr way ↦
+        let h_none : any (bools known.simd_eq.result) ≡ false =
+            let ha = any-bitmask (bools known.simd_eq.result) in
+            grind only (ha, known.to_bitmask-exc_mask.ensures.bits, way.if-exc_mask-ne0.is) in
+        let hne_all : (l : ℕ) → l < 16 → first_match_idx active (get_or known.args.left_parts.old (known.blk.i + l) 0) ≢ length active =
+            λ l hl.
+                let hns = none_set (bools known.simd_eq.result) l h_none in
+                let hz = get_or-zip_with eqb known.lookup_block16_simd-indices.result known.splat-ds_vec.result l 0 0 false
+                    (omega only (hl, known.lookup_block16_simd-indices.range-length))
+                    (grind only (hl, known.splat-ds_vec.ensures.value, lengths)) in
+                let hidx_l = known.lookup_block16_simd-indices.ensures.lanes l hl in
+                let hkey_l = known.load_u16x16-keys.ensures.value l hl in
+                let hold_l = binv.6 (known.blk.i + l) omega (omega only (hl, known.blk-test.is)) in
+                grind only (hns, known.simd_eq.ensures.value, known.splat-ds_vec.ensures.value, hl, hz, hidx_l, hkey_l, hold_l, hlen_active, lanes) in
+        let hnr = exc-none-range active known.args.left_parts.old known.blk.i 16
+            (omega only (known.blk-test.is, known.requires)) hne_all in
+        (omega only (known.blk-test.is, known.i.is),
+         omega only (binv.1, way.exc_count-is, known.i.is),
+         omega only (known.store_u16x16.ensures.len, binv.2),
+         grind only (binv.3, way.exceptions-is),
+         grind only (binv.4, way.exception_positions-is),
+         hmapped, hrem,
+         grind only (binv.7, way.exc_count-is, hnr.0, known.i.is),
+         grind only (binv.8, way.exc_count-is, way.exceptions-is, hnr.1, known.i.is),
+         grind only (binv.9, way.exc_count-is, way.exception_positions-is, hnr.2, known.i.is))
+    ]
+
+pub encode_left_parts_opt-tail-preserved {𝓁} : encode_left_parts_opt-tail-preserved-goal {𝓁}
+encode_left_parts_opt-tail-preserved known =
+    let inv = known.tail.invariant in
+    let active = take known.args.dict_size known.args.dict.now in
+    let hlen_active : length active ≡ known.args.dict_size =
+        grind only (known.requires, known.ranges.dict-length, lengths) in
+    let hkey_old : known.element-left_parts.value ≡ get_or known.args.left_parts.old known.tail.i 0 =
+        let h1 = inv.6 known.tail.i omega known.tail-test.is in
+        grind only (known.element-left_parts.is, h1, get_elem?-eq-get_or, elements) in
+    let hidx_eq : known.lookup_dict8_simd-idx.result ≡ first_match_idx active (get_or known.args.left_parts.old known.tail.i 0) =
+        grind only (known.lookup_dict8_simd-idx.ensures.value, hkey_old) in
+    let hidx_le : known.lookup_dict8_simd-idx.result ≤ known.args.dict_size =
+        let hf = first_match_idx_is_first active (get_or known.args.left_parts.old known.tail.i 0) in
+        omega only (hf.0, hlen_active, hidx_eq) in
+    let htake_step : take known.i.result known.args.left_parts.old ≡ take known.tail.i known.args.left_parts.old ++ [ get_or known.args.left_parts.old known.tail.i 0 ] =
+        let hnext : known.i.result ≡ suc known.tail.i = omega only known.i.is in
+        let hlt : known.tail.i < length known.args.left_parts.old = omega only (known.tail-test.is, known.requires) in
+        ap (λ n. take n known.args.left_parts.old) hnext ∙ take-suc known.tail.i known.args.left_parts.old 0 hlt in
+    let hlen_take_i : length (take known.tail.i known.args.left_parts.old) ≡ known.tail.i =
+        grind only (known.tail-test.is, known.requires, lengths) in
+    let hmapped : (k : ℕ) → k < known.i.result → get_or (set known.tail.left_parts known.tail.i known.lookup_dict8_simd-idx.result) k 0 ≡ first_match_idx active (get_or known.args.left_parts.old k 0) =
+        λ k hk.
+            let cases : (k < known.tail.i) ⊎ (k ≡ known.tail.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ let hprev = inv.5 k lt in grind only (hprev, lt, elements)
+            | inr eq ↦ grind only (eq, hidx_eq, known.tail-test.is, known.requires, inv.2, elements)
+            ] in
+    let hrem : (k : ℕ) → known.i.result ≤ k → k < known.args.n_values → get_or (set known.tail.left_parts known.tail.i known.lookup_dict8_simd-idx.result) k 0 ≡ get_or known.args.left_parts.old k 0 =
+        λ k hge hlt.
+            let hprev = inv.6 k (omega only (hge, known.i.is)) hlt in
+            grind only (hprev, hge, known.i.is, elements) in
+    elim known.if-idx-dict_size.branch [
+      inl way ↦
+        let heq_ds : first_match_idx active (get_or known.args.left_parts.old known.tail.i 0) ≡ length active =
+            omega only (way.if-idx-dict_size.is, hidx_le, hidx_eq, hlen_active) in
+        let hcnt : known.if-idx-dict_size.exc_count ≡ exc_count active (take known.i.result known.args.left_parts.old) =
+            let h1 = exc_count-append active (take known.tail.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.tail.i 0 ] in
+            grind only (way.exc_count-is, way.exc_count.is, inv.7, htake_step, h1, heq_ds) in
+        let hkeys : take known.if-idx-dict_size.exc_count known.if-idx-dict_size.exceptions ≡ exc_keys active (take known.i.result known.args.left_parts.old) =
+            let hlt_e : known.tail.exc_count < length known.tail.exceptions =
+                omega only (inv.1, known.tail-test.is, known.requires, inv.3) in
+            let hsuc : known.if-idx-dict_size.exc_count ≡ suc known.tail.exc_count =
+                omega only (way.exc_count-is, way.exc_count.is) in
+            let hts = ap (λ n. take n known.if-idx-dict_size.exceptions) hsuc
+                ∙ ap (take (suc known.tail.exc_count)) way.exceptions-is
+                ∙ take-set-eq known.tail.exc_count known.tail.exceptions known.element-left_parts.value 0 hlt_e in
+            let h2 = exc_keys-append active (take known.tail.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.tail.i 0 ] in
+            grind only (hts, inv.8, hkey_old, htake_step, h2, heq_ds, append-nil) in
+        let hpos : take known.if-idx-dict_size.exc_count known.if-idx-dict_size.exception_positions ≡ exc_pos active (take known.i.result known.args.left_parts.old) 0 =
+            let hlt_p : known.tail.exc_count < length known.tail.exception_positions =
+                omega only (inv.1, known.tail-test.is, known.requires, inv.4) in
+            let hsuc : known.if-idx-dict_size.exc_count ≡ suc known.tail.exc_count =
+                omega only (way.exc_count-is, way.exc_count.is) in
+            let hts = ap (λ n. take n known.if-idx-dict_size.exception_positions) hsuc
+                ∙ ap (take (suc known.tail.exc_count)) way.exception_positions-is
+                ∙ take-set-eq known.tail.exc_count known.tail.exception_positions known.tail.i 0 hlt_p in
+            let h3 = exc_pos-append active (take known.tail.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.tail.i 0 ] 0 in
+            grind only (hts, inv.9, htake_step, h3, hlen_take_i, heq_ds, append-nil) in
+        (omega only (known.tail-test.is, known.i.is),
+         omega only (inv.1, way.exc_count-is, way.exc_count.is, known.i.is),
+         grind only (inv.2, lengths),
+         grind only (inv.3, way.exceptions-is, lengths),
+         grind only (inv.4, way.exception_positions-is, lengths),
+         hmapped, hrem, hcnt, hkeys, hpos)
+    | inr way ↦
+        let hlt_ds : first_match_idx active (get_or known.args.left_parts.old known.tail.i 0) < length active =
+            omega only (way.if-idx-dict_size.is, hidx_eq, hlen_active) in
+        let hcnt : known.if-idx-dict_size.exc_count ≡ exc_count active (take known.i.result known.args.left_parts.old) =
+            let h1 = exc_count-append active (take known.tail.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.tail.i 0 ] in
+            grind only (way.exc_count-is, inv.7, htake_step, h1, hlt_ds) in
+        let hkeys : take known.if-idx-dict_size.exc_count known.if-idx-dict_size.exceptions ≡ exc_keys active (take known.i.result known.args.left_parts.old) =
+            let h2 = exc_keys-append active (take known.tail.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.tail.i 0 ] in
+            grind only (way.exc_count-is, way.exceptions-is, inv.8, htake_step, h2, hlt_ds, append-nil) in
+        let hpos : take known.if-idx-dict_size.exc_count known.if-idx-dict_size.exception_positions ≡ exc_pos active (take known.i.result known.args.left_parts.old) 0 =
+            let h3 = exc_pos-append active (take known.tail.i known.args.left_parts.old) [ get_or known.args.left_parts.old known.tail.i 0 ] 0 in
+            grind only (way.exc_count-is, way.exception_positions-is, inv.9, htake_step, h3, hlen_take_i, hlt_ds, append-nil) in
+        (omega only (known.tail-test.is, known.i.is),
+         omega only (inv.1, way.exc_count-is, known.i.is),
+         grind only (inv.2, lengths),
+         grind only (inv.3, way.exceptions-is),
+         grind only (inv.4, way.exception_positions-is),
+         hmapped, hrem, hcnt, hkeys, hpos)
+    ]
+
+-- Helper for u64x4 shift lane
+u64x4-shr-lane :
+    (v sh r : List ℕ) (rbw l : ℕ)
+    → length v ≡ 4 → sh ≡ replicate 4 rbw → r ≡ zip_with u64.shr v sh
+    → rbw < 64 → l < 4
+    → get_or r l 0 ≡ get_or v l 0 / 2 ^ rbw
+u64x4-shr-lane v sh r rbw l hv hsh hr hrbw hl =
+    let h1 = u_bin_lane u64.shr v sh r l hr (omega only (hv, hl)) (grind only (hsh, hl, lengths)) in
+    let h2 = u_splat_lane 4 rbw l sh hsh hl in
+    let hmod : rbw % 64 ≡ rbw = omega only hrbw in
+    grind only (h1, h2, hmod)
+
+u32x8-shr-lane :
+    (v sh r : List ℕ) (rbw l : ℕ)
+    → length v ≡ 8 → sh ≡ replicate 8 rbw → r ≡ zip_with u32.shr v sh
+    → rbw < 32 → l < 8
+    → get_or r l 0 ≡ get_or v l 0 / 2 ^ rbw
+u32x8-shr-lane v sh r rbw l hv hsh hr hrbw hl =
+    let h1 = u_bin_lane u32.shr v sh r l hr (omega only (hv, hl)) (grind only (hsh, hl, lengths)) in
+    let h2 = u_splat_lane 8 rbw l sh hsh hl in
+    let hmod : rbw % 32 ≡ rbw = omega only hrbw in
+    grind only (h1, h2, hmod)
+
+pub split_encode_u64_opt-cast-left_parts {𝓁} : split_encode_u64_opt-cast-left_parts-goal {𝓁}
+split_encode_u64_opt-cast-left_parts known =
+    let h0 = u64x4-shr-lane known.load_u64x4-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width 0
+        known.load_u64x4-v.range-length known.splat-vshift.ensures.value known.shr.ensures.value (omega only known.requires) omega in
+    let hval : known.element-l.value ≡ get_or known.args.input.now (known.svec.i + 0) 0 / 2 ^ known.args.right_bit_width =
+        grind only (known.element-l.is, known.to_array-l.ensures.value, h0, known.load_u64x4-v.ensures.value 0 omega, get_elem?-eq-get_or, elements) in
+    let hlt64 = each_item_nat_lt (2 ^ 64) known.args.input.now known.ranges.input-items (known.svec.i + 0) (omega only (known.svec-test.is, known.requires)) in
+    let hfit = shr-fits-u16-64 (get_or known.args.input.now (known.svec.i + 0) 0) known.args.right_bit_width hlt64 (omega only known.requires) in
+    grind only (hval, hfit)
+
+pub split_encode_u64_opt-cast-left_parts-2 {𝓁} : split_encode_u64_opt-cast-left_parts-2-goal {𝓁}
+split_encode_u64_opt-cast-left_parts-2 known =
+    let h0 = u64x4-shr-lane known.load_u64x4-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width 1
+        known.load_u64x4-v.range-length known.splat-vshift.ensures.value known.shr.ensures.value (omega only known.requires) omega in
+    let hval : known.element-l-2.value ≡ get_or known.args.input.now (known.svec.i + 1) 0 / 2 ^ known.args.right_bit_width =
+        grind only (known.element-l-2.is, known.to_array-l.ensures.value, h0, known.load_u64x4-v.ensures.value 1 omega, get_elem?-eq-get_or, elements) in
+    let hlt64 = each_item_nat_lt (2 ^ 64) known.args.input.now known.ranges.input-items (known.svec.i + 1) (omega only (known.svec-test.is, known.requires)) in
+    let hfit = shr-fits-u16-64 (get_or known.args.input.now (known.svec.i + 1) 0) known.args.right_bit_width hlt64 (omega only known.requires) in
+    grind only (hval, hfit)
+
+pub split_encode_u64_opt-cast-left_parts-3 {𝓁} : split_encode_u64_opt-cast-left_parts-3-goal {𝓁}
+split_encode_u64_opt-cast-left_parts-3 known =
+    let h0 = u64x4-shr-lane known.load_u64x4-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width 2
+        known.load_u64x4-v.range-length known.splat-vshift.ensures.value known.shr.ensures.value (omega only known.requires) omega in
+    let hval : known.element-l-3.value ≡ get_or known.args.input.now (known.svec.i + 2) 0 / 2 ^ known.args.right_bit_width =
+        grind only (known.element-l-3.is, known.to_array-l.ensures.value, h0, known.load_u64x4-v.ensures.value 2 omega, get_elem?-eq-get_or, elements) in
+    let hlt64 = each_item_nat_lt (2 ^ 64) known.args.input.now known.ranges.input-items (known.svec.i + 2) (omega only (known.svec-test.is, known.requires)) in
+    let hfit = shr-fits-u16-64 (get_or known.args.input.now (known.svec.i + 2) 0) known.args.right_bit_width hlt64 (omega only known.requires) in
+    grind only (hval, hfit)
+
+pub split_encode_u64_opt-cast-left_parts-4 {𝓁} : split_encode_u64_opt-cast-left_parts-4-goal {𝓁}
+split_encode_u64_opt-cast-left_parts-4 known =
+    let h0 = u64x4-shr-lane known.load_u64x4-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width 3
+        known.load_u64x4-v.range-length known.splat-vshift.ensures.value known.shr.ensures.value (omega only known.requires) omega in
+    let hval : known.element-l-4.value ≡ get_or known.args.input.now (known.svec.i + 3) 0 / 2 ^ known.args.right_bit_width =
+        grind only (known.element-l-4.is, known.to_array-l.ensures.value, h0, known.load_u64x4-v.ensures.value 3 omega, get_elem?-eq-get_or, elements) in
+    let hlt64 = each_item_nat_lt (2 ^ 64) known.args.input.now known.ranges.input-items (known.svec.i + 3) (omega only (known.svec-test.is, known.requires)) in
+    let hfit = shr-fits-u16-64 (get_or known.args.input.now (known.svec.i + 3) 0) known.args.right_bit_width hlt64 (omega only known.requires) in
+    grind only (hval, hfit)
+
+pub split_encode_u64_opt-svec-preserved {𝓁} : split_encode_u64_opt-svec-preserved-goal {𝓁}
+split_encode_u64_opt-svec-preserved known =
+    let inv = known.svec.invariant in
+    let hlt64 = pow2-lt-64 known.args.right_bit_width (omega only known.requires) in
+    let hmask : known.right_mask.result ≡ 2 ^ known.args.right_bit_width - 1 =
+        grind only (known.right_mask.is, known.rbw.is, hlt64) in
+    let hr : (k : ℕ) → k < known.i.result → get_or known.borrow-store_u64x4.new k 0 ≡ split_right known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.svec.i) ⊎ (known.svec.i ≤ k) = omega in
+            elim cases [
+              inl lt ↦ grind only (known.store_u64x4.ensures.before k lt, inv.3 k lt)
+            | inr ge ↦
+                let l = k - known.svec.i in
+                let hl : l < 4 = omega only (hk, ge, known.i.is) in
+                let hkl : known.svec.i + l ≡ k = omega only ge in
+                let hst = known.store_u64x4.ensures.inside l hl in
+                let hbin = u_bin_lane u64.and known.load_u64x4-v.result known.splat-vmask.result known.bitand.result l
+                    known.bitand.ensures.value (omega only (hl, known.load_u64x4-v.range-length))
+                    (grind only (hl, known.splat-vmask.ensures.value, lengths)) in
+                let hsp = u_splat_lane 4 known.right_mask.result l known.splat-vmask.result known.splat-vmask.ensures.value hl in
+                let hld = known.load_u64x4-v.ensures.value l hl in
+                grind only (hst, hbin, hsp, hld, hmask, hkl)
+            ] in
+    let hsh0 = u64x4-shr-lane known.load_u64x4-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width 0
+        known.load_u64x4-v.range-length known.splat-vshift.ensures.value known.shr.ensures.value (omega only known.requires) omega in
+    let hsh1 = u64x4-shr-lane known.load_u64x4-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width 1
+        known.load_u64x4-v.range-length known.splat-vshift.ensures.value known.shr.ensures.value (omega only known.requires) omega in
+    let hsh2 = u64x4-shr-lane known.load_u64x4-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width 2
+        known.load_u64x4-v.range-length known.splat-vshift.ensures.value known.shr.ensures.value (omega only known.requires) omega in
+    let hsh3 = u64x4-shr-lane known.load_u64x4-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width 3
+        known.load_u64x4-v.range-length known.splat-vshift.ensures.value known.shr.ensures.value (omega only known.requires) omega in
+    let hv0 : known.element-l.value ≡ split_left known.args.right_bit_width (get_or known.args.input.now (known.svec.i + 0) 0) =
+        grind only (known.element-l.is, known.to_array-l.ensures.value, hsh0, known.load_u64x4-v.ensures.value 0 omega, get_elem?-eq-get_or, elements) in
+    let hv1 : known.element-l-2.value ≡ split_left known.args.right_bit_width (get_or known.args.input.now (known.svec.i + 1) 0) =
+        grind only (known.element-l-2.is, known.to_array-l.ensures.value, hsh1, known.load_u64x4-v.ensures.value 1 omega, get_elem?-eq-get_or, elements) in
+    let hv2 : known.element-l-3.value ≡ split_left known.args.right_bit_width (get_or known.args.input.now (known.svec.i + 2) 0) =
+        grind only (known.element-l-3.is, known.to_array-l.ensures.value, hsh2, known.load_u64x4-v.ensures.value 2 omega, get_elem?-eq-get_or, elements) in
+    let hv3 : known.element-l-4.value ≡ split_left known.args.right_bit_width (get_or known.args.input.now (known.svec.i + 3) 0) =
+        grind only (known.element-l-4.is, known.to_array-l.ensures.value, hsh3, known.load_u64x4-v.ensures.value 3 omega, get_elem?-eq-get_or, elements) in
+    let new_lefts = set (set (set (set known.svec.left_parts known.svec.i known.element-l.value) (known.svec.i + 1) known.element-l-2.value) (known.svec.i + 2) known.element-l-3.value) (known.svec.i + 3) known.element-l-4.value in
+    let hl : (k : ℕ) → k < known.i.result → get_or new_lefts k 0 ≡ split_left known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.svec.i) ⊎ (known.svec.i ≤ k) = omega in
+            elim cases [
+              inl lt ↦ grind only (inv.4 k lt, lt, elements)
+            | inr ge ↦ grind only (hk, ge, known.i.is, known.svec-test.is, known.requires, inv.2, hv0, hv1, hv2, hv3, elements, lengths)
+            ] in
+    (omega only (known.svec-test.is, known.i.is),
+     omega only (known.store_u64x4.ensures.len, inv.1),
+     grind only (inv.2, lengths),
+     hr, hl)
+
+pub split_encode_u64_opt-cast-left_parts-5 {𝓁} : split_encode_u64_opt-cast-left_parts-5-goal {𝓁}
+split_encode_u64_opt-cast-left_parts-5 known =
+    let hrbw : 48 ≤ known.rbw.result = omega only (known.requires, known.rbw.is) in
+    shr-fits-u16-64 known.element-input.value known.rbw.result known.ranges-tmp.tmp hrbw
+
+pub split_encode_u64_opt-stail-preserved {𝓁} : split_encode_u64_opt-stail-preserved-goal {𝓁}
+split_encode_u64_opt-stail-preserved known =
+    let inv = known.stail.invariant in
+    let hlt64 = pow2-lt-64 known.args.right_bit_width (omega only known.requires) in
+    let hmask : known.right_mask.result ≡ 2 ^ known.args.right_bit_width - 1 =
+        grind only (known.right_mask.is, known.rbw.is, hlt64) in
+    let hget : known.element-input.value ≡ get_or known.args.input.now known.stail.i 0 =
+        grind only (known.element-input.is, get_elem?-eq-get_or, elements) in
+    let hr : (k : ℕ) → k < known.i.result → get_or (set known.stail.right_parts known.stail.i (bit_and known.element-input.value known.right_mask.result)) k 0 ≡ split_right known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.stail.i) ⊎ (k ≡ known.stail.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ grind only (inv.3 k lt, lt, elements)
+            | inr eq ↦ grind only (eq, hmask, hget, known.stail-test.is, known.requires, inv.1, elements)
+            ] in
+    let hl : (k : ℕ) → k < known.i.result → get_or (set known.stail.left_parts known.stail.i (known.element-input.value / 2 ^ known.rbw.result)) k 0 ≡ split_left known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.stail.i) ⊎ (k ≡ known.stail.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ grind only (inv.4 k lt, lt, elements)
+            | inr eq ↦ grind only (eq, known.rbw.is, hget, known.stail-test.is, known.requires, inv.2, elements)
+            ] in
+    (omega only (known.stail-test.is, known.i.is),
+     grind only (inv.1, lengths),
+     grind only (inv.2, lengths),
+     hr, hl)
+
+pub split_encode_u64_opt-returns-clause-exc_cnt {𝓁} : split_encode_u64_opt-returns-clause-exc_cnt-goal {𝓁}
+split_encode_u64_opt-returns-clause-exc_cnt known =
+    let inv = known.stail.invariant in
+    let heq_n : known.stail.i ≡ known.args.n_values = omega only (inv.0, known.stail-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.stail.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_opt.ensures.exc_cnt, hlist)
+
+pub split_encode_u64_opt-returns-clause-exc_keys {𝓁} : split_encode_u64_opt-returns-clause-exc_keys-goal {𝓁}
+split_encode_u64_opt-returns-clause-exc_keys known =
+    let inv = known.stail.invariant in
+    let heq_n : known.stail.i ≡ known.args.n_values = omega only (inv.0, known.stail-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.stail.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_opt.ensures.exc_keys, known.end-exceptions, hlist)
+
+pub split_encode_u64_opt-returns-clause-exc_pos {𝓁} : split_encode_u64_opt-returns-clause-exc_pos-goal {𝓁}
+split_encode_u64_opt-returns-clause-exc_pos known =
+    let inv = known.stail.invariant in
+    let heq_n : known.stail.i ≡ known.args.n_values = omega only (inv.0, known.stail-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.stail.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_opt.ensures.exc_pos, known.end-exception_positions, hlist)
+
+pub split_encode_u32_opt-cast-left_parts {𝓁} : split_encode_u32_opt-cast-left_parts-goal {𝓁}
+split_encode_u32_opt-cast-left_parts known =
+    let h0 = u32x8-shr-lane known.load_u32x8-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width known.sstore.j
+        known.load_u32x8-v.range-length (grind only (known.splat-vshift.ensures.value, known.rbw.is)) known.shr.ensures.value
+        (omega only known.requires) known.sstore-test.is in
+    let hval : known.element-l.value ≡ get_or known.args.input.now (known.svec.i + known.sstore.j) 0 / 2 ^ known.args.right_bit_width =
+        grind only (known.element-l.is, known.to_array-l.ensures.value, h0, known.load_u32x8-v.ensures.value known.sstore.j known.sstore-test.is, get_elem?-eq-get_or, elements) in
+    let hlt32 = each_item_nat_lt (2 ^ 32) known.args.input.now known.ranges.input-items (known.svec.i + known.sstore.j) (omega only (known.svec-test.is, known.sstore-test.is, known.requires)) in
+    let hfit = shr-fits-u16-32 (get_or known.args.input.now (known.svec.i + known.sstore.j) 0) known.args.right_bit_width hlt32 (omega only known.requires) in
+    grind only (hval, hfit)
+
+pub split_encode_u32_opt-sstore-preserved {𝓁} : split_encode_u32_opt-sstore-preserved-goal {𝓁}
+split_encode_u32_opt-sstore-preserved known =
+    let inv = known.sstore.invariant in
+    let hlt32 = pow2-lt-32 known.args.right_bit_width (omega only known.requires) in
+    let hmask : known.right_mask32.result ≡ 2 ^ known.args.right_bit_width - 1 =
+        grind only (known.right_mask32.is, known.rbw.is, hlt32) in
+    let pos = known.svec.i + known.sstore.j in
+    let hpos_lt : pos < known.args.n_values = omega only (known.svec-test.is, known.sstore-test.is) in
+    let hbin_r = u_bin_lane u32.and known.load_u32x8-v.result known.splat-vmask.result known.bitand.result known.sstore.j
+        known.bitand.ensures.value (omega only (known.sstore-test.is, known.load_u32x8-v.range-length))
+        (grind only (known.sstore-test.is, known.splat-vmask.ensures.value, lengths)) in
+    let hsp_r = u_splat_lane 8 known.right_mask32.result known.sstore.j known.splat-vmask.result known.splat-vmask.ensures.value known.sstore-test.is in
+    let hld = known.load_u32x8-v.ensures.value known.sstore.j known.sstore-test.is in
+    let hr_val : known.element-r.value ≡ split_right known.args.right_bit_width (get_or known.args.input.now pos 0) =
+        grind only (known.element-r.is, known.to_array-r.ensures.value, hbin_r, hsp_r, hld, hmask, get_elem?-eq-get_or, elements) in
+    let hsh = u32x8-shr-lane known.load_u32x8-v.result known.splat-vshift.result known.shr.result known.args.right_bit_width known.sstore.j
+        known.load_u32x8-v.range-length (grind only (known.splat-vshift.ensures.value, known.rbw.is)) known.shr.ensures.value
+        (omega only known.requires) known.sstore-test.is in
+    let hl_val : known.element-l.value ≡ split_left known.args.right_bit_width (get_or known.args.input.now pos 0) =
+        grind only (known.element-l.is, known.to_array-l.ensures.value, hsh, hld, get_elem?-eq-get_or, elements) in
+    let hr : (k : ℕ) → k < known.svec.i + known.j.result → get_or (set known.sstore.right_parts pos known.element-r.value) k 0 ≡ split_right known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < pos) ⊎ (k ≡ pos) = omega only (hk, known.j.is) in
+            elim cases [
+              inl lt ↦ grind only (inv.3 k lt, lt, elements)
+            | inr eq ↦ grind only (eq, hr_val, hpos_lt, known.requires, inv.1, elements)
+            ] in
+    let hl : (k : ℕ) → k < known.svec.i + known.j.result → get_or (set known.sstore.left_parts pos known.element-l.value) k 0 ≡ split_left known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < pos) ⊎ (k ≡ pos) = omega only (hk, known.j.is) in
+            elim cases [
+              inl lt ↦ grind only (inv.4 k lt, lt, elements)
+            | inr eq ↦ grind only (eq, hl_val, hpos_lt, known.requires, inv.2, elements)
+            ] in
+    (omega only (known.sstore-test.is, known.j.is),
+     grind only (inv.1, lengths),
+     grind only (inv.2, lengths),
+     hr, hl)
+
+pub split_encode_u32_opt-cast-left_parts-2 {𝓁} : split_encode_u32_opt-cast-left_parts-2-goal {𝓁}
+split_encode_u32_opt-cast-left_parts-2 known =
+    let hrbw : 16 ≤ known.rbw.result = omega only (known.requires, known.rbw.is) in
+    shr-fits-u16-32 known.element-input.value known.rbw.result known.ranges-tmp.tmp hrbw
+
+pub split_encode_u32_opt-stail-preserved {𝓁} : split_encode_u32_opt-stail-preserved-goal {𝓁}
+split_encode_u32_opt-stail-preserved known =
+    let inv = known.stail.invariant in
+    let hlt32 = pow2-lt-32 known.args.right_bit_width (omega only known.requires) in
+    let hmask : known.right_mask64.result ≡ 2 ^ known.args.right_bit_width - 1 =
+        grind only (known.right_mask64.is, known.right_mask32.is, known.rbw.is, hlt32) in
+    let hget : known.element-input.value ≡ get_or known.args.input.now known.stail.i 0 =
+        grind only (known.element-input.is, get_elem?-eq-get_or, elements) in
+    let hr : (k : ℕ) → k < known.i.result → get_or (set known.stail.right_parts known.stail.i (bit_and known.element-input.value known.right_mask64.result)) k 0 ≡ split_right known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.stail.i) ⊎ (k ≡ known.stail.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ grind only (inv.3 k lt, lt, elements)
+            | inr eq ↦ grind only (eq, hmask, hget, known.stail-test.is, known.requires, inv.1, elements)
+            ] in
+    let hl : (k : ℕ) → k < known.i.result → get_or (set known.stail.left_parts known.stail.i (known.element-input.value / 2 ^ known.rbw.result)) k 0 ≡ split_left known.args.right_bit_width (get_or known.args.input.now k 0) =
+        λ k hk.
+            let cases : (k < known.stail.i) ⊎ (k ≡ known.stail.i) = omega only (hk, known.i.is) in
+            elim cases [
+              inl lt ↦ grind only (inv.4 k lt, lt, elements)
+            | inr eq ↦ grind only (eq, known.rbw.is, hget, known.stail-test.is, known.requires, inv.2, elements)
+            ] in
+    (omega only (known.stail-test.is, known.i.is),
+     grind only (inv.1, lengths),
+     grind only (inv.2, lengths),
+     hr, hl)
+
+pub split_encode_u32_opt-returns-clause-exc_cnt {𝓁} : split_encode_u32_opt-returns-clause-exc_cnt-goal {𝓁}
+split_encode_u32_opt-returns-clause-exc_cnt known =
+    let inv = known.stail.invariant in
+    let heq_n : known.stail.i ≡ known.args.n_values = omega only (inv.0, known.stail-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.stail.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_opt.ensures.exc_cnt, hlist)
+
+pub split_encode_u32_opt-returns-clause-exc_keys {𝓁} : split_encode_u32_opt-returns-clause-exc_keys-goal {𝓁}
+split_encode_u32_opt-returns-clause-exc_keys known =
+    let inv = known.stail.invariant in
+    let heq_n : known.stail.i ≡ known.args.n_values = omega only (inv.0, known.stail-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.stail.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_opt.ensures.exc_keys, known.end-exceptions, hlist)
+
+pub split_encode_u32_opt-returns-clause-exc_pos {𝓁} : split_encode_u32_opt-returns-clause-exc_pos-goal {𝓁}
+split_encode_u32_opt-returns-clause-exc_pos known =
+    let inv = known.stail.invariant in
+    let heq_n : known.stail.i ≡ known.args.n_values = omega only (inv.0, known.stail-test.is) in
+    let hlist = take-eq-split_lefts known.args.right_bit_width known.args.n_values known.stail.left_parts known.args.input.now
+        (omega only (known.requires, inv.2)) (omega only known.requires)
+        (λ k hk. inv.4 k (omega only (hk, heq_n))) in
+    grind only (known.encode_left_parts_opt.ensures.exc_pos, known.end-exception_positions, hlist)
